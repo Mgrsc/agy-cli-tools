@@ -24,6 +24,7 @@ import {
   StatuslinePreviewResponse,
   api,
 } from "../api";
+import { copyText } from "../lib/clipboard";
 
 type ScenarioId = "wide" | "standard" | "narrow" | "alert" | "live";
 type ConfigTab = "layout" | "appearance" | "thresholds";
@@ -496,11 +497,10 @@ export function StatuslineView() {
 
   const handleCopyJson = async () => {
     if (!draft) return;
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(draft, null, 2));
+    if (await copyText(JSON.stringify(draft, null, 2))) {
       setCopiedJson(true);
       window.setTimeout(() => setCopiedJson(false), 1800);
-    } catch {
+    } else {
       setError("复制失败，请手动选中复制");
     }
   };

@@ -23,6 +23,7 @@ import {
 import { EChart } from "../components/EChart";
 import { TokenAdvisorPanel } from "../components/TokenAdvisorPanel";
 import { VariantBadge } from "../components/VariantBadge";
+import { copyText } from "../lib/clipboard";
 
 interface SessionsViewProps {
   filter: FilterState;
@@ -482,11 +483,13 @@ export function SessionsView({
                         type="button"
                         title="复制到终端可直接恢复并继续这场对话"
                         onClick={() => {
-                          navigator.clipboard?.writeText(
-                            `agy --resume ${detail.session.conversation_id}`
+                          void copyText(`agy --resume ${detail.session.conversation_id}`).then(
+                            (ok) => {
+                              if (!ok) return;
+                              setCopiedResume(true);
+                              window.setTimeout(() => setCopiedResume(false), 1800);
+                            }
                           );
-                          setCopiedResume(true);
-                          window.setTimeout(() => setCopiedResume(false), 1800);
                         }}
                         className="inline-flex h-7 items-center gap-1 rounded-md bg-blue-50 px-2.5 text-xs font-medium text-blue-700 transition hover:bg-blue-100 dark:bg-blue-500/15 dark:text-blue-300"
                       >

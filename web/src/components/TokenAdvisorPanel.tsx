@@ -29,6 +29,7 @@ import {
   fmtRelativeTs,
   fmtTokens,
 } from "../api";
+import { copyText } from "../lib/clipboard";
 import { ModelCombobox } from "../views/agyconfig/ModelCombobox";
 
 interface TokenAdvisorPanelProps {
@@ -269,6 +270,8 @@ export function TokenAdvisorPanel({
   const [startingAi, setStartingAi] = useState(false);
   const [actionMsg, setActionMsg] = useState("");
   const [applyingAction, setApplyingAction] = useState<string | null>(null);
+  const [appliedActions, setAppliedActions] = useState<Record<string, boolean>>({});
+  const [recErrors, setRecErrors] = useState<Record<string, string>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [showMarkdown, setShowMarkdown] = useState(false);
   const [reportCollapsed, setReportCollapsed] = useState(false);
@@ -397,6 +400,11 @@ export function TokenAdvisorPanel({
     }
   };
 
+  useEffect(() => {
+    setAppliedActions({});
+    setRecErrors({});
+  }, [activeReport?.id]);
+
   const handleSelectHistory = async (id: string) => {
     if (!id) return;
     try {
@@ -410,14 +418,23 @@ export function TokenAdvisorPanel({
   const handleRecommendationAction = async (rec: AdvisorRecommendation, key: string) => {
     setActionMsg("");
     setError("");
+    setRecErrors((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
     if (rec.action_type === "disable_mcp" && rec.action_target) {
       setApplyingAction(key);
       try {
         await api.agySetMcpEnabled(rec.action_target, false);
+        setAppliedActions((prev) => ({ ...prev, [key]: true }));
         setActionMsg(`已一键禁用 MCP：${rec.action_target}`);
         await loadDigest();
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        const msg = e instanceof Error ? e.message : String(e);
+        setRecErrors((prev) => ({ ...prev, [key]: msg }));
+        setError(msg);
       } finally {
         setApplyingAction(null);
       }
@@ -432,10 +449,13 @@ export function TokenAdvisorPanel({
       setApplyingAction(key);
       try {
         await api.agyCompactApply(rec.action_target);
+        setAppliedActions((prev) => ({ ...prev, [key]: true }));
         setActionMsg(`已一键应用自动压缩策略：${rec.action_target}`);
         await loadDigest();
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        const msg = e instanceof Error ? e.message : String(e);
+        setRecErrors((prev) => ({ ...prev, [key]: msg }));
+        setError(msg);
       } finally {
         setApplyingAction(null);
       }
@@ -443,34 +463,56 @@ export function TokenAdvisorPanel({
     }
 
     const textToCopy = rec.copy_prompt || rec.detail;
-    try {
-      await navigator.clipboard.writeText(textToCopy);
+    const ok = await copyText(textToCopy);
+    if (ok) {
       setCopiedKey(key);
       window.setTimeout(() => setCopiedKey(null), 1800);
-    } catch {
+    } else {
       setCopiedKey(null);
+      const msg = "复制失败，请检查浏览器剪贴板权限";
+      setRecErrors((prev) => ({ ...prev, [key]: msg }));
+      setError(msg);
     }
   };
 
   const handleCopyDigest = async () => {
     if (!digest) return;
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(digest, null, 2));
+    const ok = await copyText(JSON.stringify(digest, null, 2));
+    if (ok) {
       setCopiedJson(true);
       window.setTimeout(() => setCopiedJson(false), 1800);
-    } catch {
+    } else {
       setCopiedJson(false);
+      setError("复制摘要失败，请检查浏览器剪贴板权限");
     }
   };
 
   const handleCopyMarkdown = async () => {
-    if (!activeReport?.result.markdown_report) return;
-    try {
-      await navigator.clipboard.writeText(activeReport.result.markdown_report);
+    if (!activeReport) return;
+    const fallbackMd = [
+      `# ${activeReport.result.headline}`,
+      "",
+      `预计可省：${activeReport.result.estimated_savings_pct}`,
+      "",
+      "## 核心根因",
+      ...activeReport.result.root_causes.map(
+        (c) => `- **${c.title}**（${severityLabel(c.severity)}）：${c.impact} ${c.evidence}`.trim()
+      ),
+      "",
+      "## 可执行优化建议",
+      ...activeReport.result.recommendations.map(
+        (r) =>
+          `${r.priority}. **[${r.category}] ${r.title}**（${r.expected_gain}）\n   ${r.detail}`
+      ),
+    ].join("\n");
+    const content = activeReport.result.markdown_report?.trim() || fallbackMd;
+    const ok = await copyText(content);
+    if (ok) {
       setCopiedKey("markdown");
       window.setTimeout(() => setCopiedKey(null), 1800);
-    } catch {
+    } else {
       setCopiedKey(null);
+      setError("复制报告失败，请检查浏览器剪贴板权限");
     }
   };
 
@@ -1005,6 +1047,14 @@ export function TokenAdvisorPanel({
                           rec.action_type === "apply_compact" &&
                           Boolean(rec.action_target && COMPACT_STRATEGIES.has(rec.action_target));
                         const canCopyPrompt = Boolean(rec.copy_prompt);
+                        const mcpEntry = canDisableMcp
+                          ? digest?.mcp_utilization.find((m) => m.name === rec.action_target)
+                          : undefined;
+                        const isMcpAlreadyDisabled = Boolean(
+                          canDisableMcp && (appliedActions[key] || (mcpEntry && !mcpEntry.enabled))
+                        );
+                        const isCompactApplied = Boolean(canApplyCompact && appliedActions[key]);
+                        const recErr = recErrors[key];
                         const { lead, steps } = splitDetailSteps(rec.detail);
 
                         return (
@@ -1050,27 +1100,53 @@ export function TokenAdvisorPanel({
                               </div>
                             </div>
 
-                            <div className="flex shrink-0 sm:w-36 sm:justify-end sm:pt-0.5">
+                            <div className="flex shrink-0 flex-col items-stretch gap-1 sm:w-40 sm:items-end sm:pt-0.5">
                               {canDisableMcp ? (
-                                <button
-                                  type="button"
-                                  disabled={applyingAction === key}
-                                  onClick={() => void handleRecommendationAction(rec, key)}
-                                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-medium text-rose-700 transition hover:bg-rose-500/20 disabled:opacity-50 sm:w-auto dark:text-rose-300"
-                                >
-                                  <PowerOff className="h-3 w-3" />
-                                  禁用 {rec.action_target}
-                                </button>
+                                isMcpAlreadyDisabled ? (
+                                  <span className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-medium text-emerald-700 sm:w-auto dark:text-emerald-300">
+                                    <Check className="h-3 w-3" />
+                                    已禁用 {rec.action_target}
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={applyingAction === key}
+                                    onClick={() => void handleRecommendationAction(rec, key)}
+                                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-medium text-rose-700 transition hover:bg-rose-500/20 disabled:opacity-50 sm:w-auto dark:text-rose-300"
+                                  >
+                                    {applyingAction === key ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <PowerOff className="h-3 w-3" />
+                                    )}
+                                    {applyingAction === key
+                                      ? "禁用中…"
+                                      : `禁用 ${rec.action_target}`}
+                                  </button>
+                                )
                               ) : canApplyCompact ? (
-                                <button
-                                  type="button"
-                                  disabled={applyingAction === key}
-                                  onClick={() => void handleRecommendationAction(rec, key)}
-                                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-blue-500/35 bg-blue-500/10 px-2.5 py-1.5 text-[11px] font-medium text-blue-700 transition hover:bg-blue-500/20 disabled:opacity-50 sm:w-auto dark:text-blue-300"
-                                >
-                                  <SlidersHorizontal className="h-3 w-3" />
-                                  应用 {rec.action_target}
-                                </button>
+                                isCompactApplied ? (
+                                  <span className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-medium text-emerald-700 sm:w-auto dark:text-emerald-300">
+                                    <Check className="h-3 w-3" />
+                                    已应用 {rec.action_target}
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={applyingAction === key}
+                                    onClick={() => void handleRecommendationAction(rec, key)}
+                                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-blue-500/35 bg-blue-500/10 px-2.5 py-1.5 text-[11px] font-medium text-blue-700 transition hover:bg-blue-500/20 disabled:opacity-50 sm:w-auto dark:text-blue-300"
+                                  >
+                                    {applyingAction === key ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <SlidersHorizontal className="h-3 w-3" />
+                                    )}
+                                    {applyingAction === key
+                                      ? "应用中…"
+                                      : `应用 ${rec.action_target}`}
+                                  </button>
+                                )
                               ) : (
                                 <button
                                   type="button"
@@ -1088,6 +1164,11 @@ export function TokenAdvisorPanel({
                                     ? "复制改造提示词"
                                     : "复制建议"}
                                 </button>
+                              )}
+                              {recErr && (
+                                <span className="text-[10px] leading-snug text-rose-600 sm:text-right dark:text-rose-400">
+                                  {recErr}
+                                </span>
                               )}
                             </div>
                           </div>

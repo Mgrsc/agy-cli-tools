@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { AgyMcpServer, api } from "../../api";
+import { copyText } from "../../lib/clipboard";
 import {
   Badge,
   BackupsList,
@@ -344,15 +345,14 @@ export function McpPanel() {
 
   const copyEndpoint = async (key: string, text: string) => {
     if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text)) {
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       setCopiedKey(key);
       copyTimerRef.current = window.setTimeout(() => {
         setCopiedKey(null);
         copyTimerRef.current = null;
       }, COPY_FEEDBACK_MS);
-    } catch {
+    } else {
       showFlash({ kind: "error", text: "复制失败，请手动选中复制" });
     }
   };

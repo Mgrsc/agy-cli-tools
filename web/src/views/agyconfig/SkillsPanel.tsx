@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { AgySkill, api } from "../../api";
+import { copyText } from "../../lib/clipboard";
 import {
   Badge,
   DiffView,
@@ -364,15 +365,14 @@ export function SkillsPanel() {
   };
 
   const copyPath = async (path: string) => {
-    try {
-      await navigator.clipboard.writeText(path);
+    if (await copyText(path)) {
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       setCopiedPath(true);
       copyTimerRef.current = window.setTimeout(() => {
         setCopiedPath(false);
         copyTimerRef.current = null;
       }, COPY_FEEDBACK_MS);
-    } catch {
+    } else {
       showFlash({ kind: "error", text: "复制路径失败" });
     }
   };

@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { VaultAccount, VaultOverviewResponse, api, fmtRelativeTs } from "../api";
+import { copyText } from "../lib/clipboard";
 import { ImportAccountModal, OAuthAccountModal } from "../components/quota/AccountModals";
 import {
   ImageQuotaRows,
@@ -398,11 +399,10 @@ export function AccountsQuotaView({
 
   const handleCopyOAuthUrl = async () => {
     if (!oauthUrl) return;
-    try {
-      await navigator.clipboard.writeText(oauthUrl);
+    if (await copyText(oauthUrl)) {
       setCopiedOauth(true);
       setTimeout(() => setCopiedOauth(false), 1800);
-    } catch {
+    } else {
       showToast("err", "复制失败，请手动选中链接复制");
     }
   };
