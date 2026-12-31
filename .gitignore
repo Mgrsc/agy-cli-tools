@@ -1,0 +1,8 @@
+/target
+/dist
+.dev/
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+__pycache__/
+

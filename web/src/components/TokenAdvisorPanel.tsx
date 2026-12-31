@@ -1,0 +1,1026 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Bot,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Copy,
+  History,
+  Loader2,
+  PowerOff,
+  RefreshCw,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+} from "lucide-react";
+import {
+  AdvisorDigest,
+  AdvisorRecommendation,
+  AdvisorReport,
+  AdvisorRuntimeStatus,
+  api,
+  fmtRelativeTs,
+  fmtTokens,
+} from "../api";
+import { ModelCombobox } from "../views/agyconfig/ModelCombobox";
+
+interface TokenAdvisorPanelProps {
+  mode: "global" | "session";
+  conversationId?: string;
+  refreshKey?: number;
+  onInspectSession?: (conversationId: string) => void;
+  onOpenCompactConfig?: () => void;
+}
+
+const DAY_OPTIONS = [7, 14, 30] as const;
+const EFFORT_OPTIONS: { value: "low" | "medium" | "high"; label: string }[] = [
+  { value: "low", label: "Low（极省）" },
+  { value: "medium", label: "Medium（推荐）" },
+  { value: "high", label: "High（深度）" },
+];
+const COMPACT_STRATEGIES = new Set(["quota_saver", "balanced", "continuity"]);
+
+function parseInlineEffort(model: string): "low" | "medium" | "high" | null {
+  const low = model.trim().toLowerCase();
+  if (low.endsWith("(low)")) return "low";
+  if (low.endsWith("(medium)")) return "medium";
+  if (low.endsWith("(high)")) return "high";
+  return null;
+}
+
+function isDisallowedAdvisorModel(model: string): boolean {
+  const low = model.trim().toLowerCase();
+  return low.endsWith("(xhigh)") || low.endsWith("(max)");
+}
+
+function severityBadge(severity: string): string {
+  if (severity === "high") {
+    return "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30";
+  }
+  if (severity === "medium") {
+    return "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30";
+  }
+  return "bg-zinc-500/10 text-zinc-600 dark:text-zinc-300 border-zinc-500/20";
+}
+
+function severityLabel(severity: string): string {
+  if (severity === "high") return "高收益";
+  if (severity === "medium") return "中收益";
+  return "提示";
+}
+
+function reportMatchesScope(
+  report: AdvisorReport | null,
+  mode: "global" | "session",
+  conversationId?: string
+): boolean {
+  if (!report) return false;
+  if (mode === "global") return report.scope.kind === "global";
+  return (
+    report.scope.kind === "session_tree" &&
+    Boolean(conversationId) &&
+    report.scope.root_conversation_id === conversationId
+  );
+}
+
+export function TokenAdvisorPanel({
+  mode,
+  conversationId,
+  refreshKey = 0,
+  onInspectSession,
+  onOpenCompactConfig,
+}: TokenAdvisorPanelProps) {
+  const [days, setDays] = useState<number>(14);
+  const [digest, setDigest] = useState<AdvisorDigest | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [showRaw, setShowRaw] = useState(false);
+  const [copiedJson, setCopiedJson] = useState(false);
+  const [disablingMcp, setDisablingMcp] = useState<string | null>(null);
+
+  const [runtime, setRuntime] = useState<AdvisorRuntimeStatus | null>(null);
+  const [activeReport, setActiveReport] = useState<AdvisorReport | null>(null);
+  const [effort, setEffort] = useState<"low" | "medium" | "high">("medium");
+  const [selectedModel, setSelectedModel] = useState("");
+  const [modelOptions, setModelOptions] = useState<string[]>([]);
+  const [defaultModel, setDefaultModel] = useState("");
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [startingAi, setStartingAi] = useState(false);
+  const [actionMsg, setActionMsg] = useState("");
+  const [applyingAction, setApplyingAction] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [showMarkdown, setShowMarkdown] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  const loadDigest = useCallback(async () => {
+    if (mode === "session" && !conversationId) return;
+    setLoading(true);
+    setError("");
+    try {
+      const data = await api.advisorDigest(
+        mode === "session" ? { conversation_id: conversationId, days } : { days }
+      );
+      setDigest(data);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [mode, conversationId, days]);
+
+  const loadStatus = useCallback(async () => {
+    try {
+      const st = await api.advisorStatus();
+      setRuntime(st);
+      if (reportMatchesScope(st.latest_report, mode, digest?.scope.root_conversation_id ?? conversationId)) {
+        setActiveReport((prev) =>
+          prev && prev.id === st.latest_report?.id ? prev : st.latest_report
+        );
+      }
+    } catch {
+      setRuntime(null);
+    }
+  }, [mode, conversationId, digest?.scope.root_conversation_id]);
+
+  useEffect(() => {
+    void loadDigest();
+  }, [loadDigest, refreshKey]);
+
+  useEffect(() => {
+    void loadStatus();
+  }, [loadStatus, refreshKey]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .agySettings()
+      .then((res) => {
+        if (cancelled) return;
+        setModelOptions((res.options?.models ?? []).filter((m) => !isDisallowedAdvisorModel(m)));
+        setDefaultModel(res.settings.model?.trim() || "");
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!runtime?.running) {
+      setElapsedSec(0);
+      return;
+    }
+    const tick = () => {
+      if (runtime.started_at) {
+        setElapsedSec(Math.max(0, Math.floor(Date.now() / 1000) - runtime.started_at));
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    const poll = window.setInterval(() => {
+      void loadStatus();
+    }, 1500);
+    return () => {
+      window.clearInterval(timer);
+      window.clearInterval(poll);
+    };
+  }, [runtime?.running, runtime?.started_at, loadStatus]);
+
+  const handleDisableMcp = async (name: string) => {
+    setDisablingMcp(name);
+    setActionMsg("");
+    try {
+      await api.agySetMcpEnabled(name, false);
+      setActionMsg(`已禁用 MCP: ${name}`);
+      await loadDigest();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDisablingMcp(null);
+    }
+  };
+
+  const effectiveModel = selectedModel.trim() || defaultModel;
+  const inlineEffort = parseInlineEffort(effectiveModel);
+  const effectiveEffort = inlineEffort ?? effort;
+
+  const handleRunAi = async () => {
+    setStartingAi(true);
+    setError("");
+    setActionMsg("");
+    try {
+      await api.advisorAnalyze({
+        conversation_id: mode === "session" ? conversationId : undefined,
+        days: mode === "global" ? days : undefined,
+        effort: effectiveEffort,
+        model: selectedModel.trim() || undefined,
+        authorized: true,
+      });
+      setConfirmOpen(false);
+      await loadStatus();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setStartingAi(false);
+    }
+  };
+
+  const handleCancelAi = async () => {
+    try {
+      await api.advisorCancel();
+      await loadStatus();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleSelectHistory = async (id: string) => {
+    if (!id) return;
+    try {
+      const rep = await api.advisorReport(id);
+      setActiveReport(rep);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleRecommendationAction = async (rec: AdvisorRecommendation, key: string) => {
+    setActionMsg("");
+    setError("");
+    if (rec.action_type === "disable_mcp" && rec.action_target) {
+      setApplyingAction(key);
+      try {
+        await api.agySetMcpEnabled(rec.action_target, false);
+        setActionMsg(`已一键禁用 MCP：${rec.action_target}`);
+        await loadDigest();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setApplyingAction(null);
+      }
+      return;
+    }
+
+    if (
+      rec.action_type === "apply_compact" &&
+      rec.action_target &&
+      COMPACT_STRATEGIES.has(rec.action_target)
+    ) {
+      setApplyingAction(key);
+      try {
+        await api.agyCompactApply(rec.action_target);
+        setActionMsg(`已一键应用自动压缩策略：${rec.action_target}`);
+        await loadDigest();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setApplyingAction(null);
+      }
+      return;
+    }
+
+    const textToCopy = rec.copy_prompt || rec.detail;
+    try {
+      await navigator.clipboard.writeText(textToCopy);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey(null), 1800);
+    } catch {
+      setCopiedKey(null);
+    }
+  };
+
+  const handleCopyDigest = async () => {
+    if (!digest) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(digest, null, 2));
+      setCopiedJson(true);
+      window.setTimeout(() => setCopiedJson(false), 1800);
+    } catch {
+      setCopiedJson(false);
+    }
+  };
+
+  const handleCopyMarkdown = async () => {
+    if (!activeReport?.result.markdown_report) return;
+    try {
+      await navigator.clipboard.writeText(activeReport.result.markdown_report);
+      setCopiedKey("markdown");
+      window.setTimeout(() => setCopiedKey(null), 1800);
+    } catch {
+      setCopiedKey(null);
+    }
+  };
+
+  const idleMcps = digest?.mcp_utilization.filter((m) => m.idle_enabled) ?? [];
+  const kbUsed = digest ? (digest.budget.serialized_bytes / 1024).toFixed(1) : "0.0";
+  const kbMax = digest ? (digest.budget.max_bytes / 1024).toFixed(0) : "10";
+  const scopeRootId = digest?.scope.root_conversation_id ?? conversationId;
+  const scopedHistory = (runtime?.history ?? []).filter((h) =>
+    mode === "global"
+      ? h.scope.kind === "global"
+      : h.scope.kind === "session_tree" && h.scope.root_conversation_id === scopeRootId
+  );
+
+  return (
+    <div className="card p-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Sparkles className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+            <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+              {mode === "global" ? "Token 消耗诊断与 AI 优化建议" : "会话树消耗诊断（含全部子代理）"}
+            </h2>
+            <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+              0 Token 预处理
+            </span>
+          </div>
+          <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+            先由 Rust 压成 ≤{kbMax} KB 脱敏摘要包，再按需授权一次性只读 `agy -p` 输出结构化优化方案。
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {mode === "global" && (
+            <div className="inline-flex rounded-lg border border-zinc-200 p-0.5 text-xs dark:border-white/10">
+              {DAY_OPTIONS.map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setDays(d)}
+                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                    days === d
+                      ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
+                      : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+                  }`}
+                >
+                  近 {d} 天
+                </button>
+              ))}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void loadDigest()}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 disabled:opacity-50 dark:border-white/10 dark:text-zinc-200 dark:hover:bg-white/[0.05]"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            刷新
+          </button>
+
+          {runtime?.running ? (
+            <button
+              type="button"
+              onClick={() => void handleCancelAi()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-700 transition hover:bg-rose-500/20 dark:text-rose-300"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              中止 AI 分析 ({elapsedSec}s)
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!runtime?.agy_available || !digest}
+              onClick={() => setConfirmOpen((v) => !v)}
+              title={
+                runtime?.agy_available
+                  ? "使用脱敏摘要包调用一次性只读 agy -p 分析"
+                  : "本机未检测到 agy CLI，仅可使用 0-Token 确定性诊断"
+              }
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Bot className="h-3.5 w-3.5" />
+              {runtime?.agy_available ? "授权 AI 深度分析" : "未检测到 agy CLI"}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {confirmOpen && digest && !runtime?.running && (
+        <div className="mt-3 rounded-xl border border-blue-500/30 bg-blue-500/[0.06] p-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold text-blue-900 dark:text-blue-200">
+              确认授权调用本机 `agy -p` 运行一次性只读分析
+            </div>
+          </div>
+          <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div className={inlineEffort ? "sm:col-span-2" : ""}>
+              <div className="mb-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
+                分析模型（已过滤 XHigh/Max，留空则跟随 agy 默认）
+              </div>
+              <ModelCombobox
+                value={selectedModel}
+                options={modelOptions}
+                placeholder={defaultModel || "agy 默认"}
+                onChange={setSelectedModel}
+              />
+            </div>
+            {!inlineEffort && (
+              <div>
+                <div className="mb-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
+                  推理档位（当前模型未内置档位，禁止 xhigh）
+                </div>
+                <select
+                  value={effort}
+                  onChange={(e) => setEffort(e.target.value as "low" | "medium" | "high")}
+                  className="h-9 w-full rounded-lg border border-gray-200 bg-white px-2.5 text-xs text-gray-900 outline-none focus:border-blue-500 dark:border-white/10 dark:bg-[#16181d] dark:text-gray-100"
+                >
+                  {EFFORT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+          <ul className="mt-2.5 list-disc space-y-1 pl-4 text-zinc-600 dark:text-zinc-300">
+            <li>
+              本次调用模型：
+              <strong className="font-mono">
+                {selectedModel.trim() || (defaultModel ? `${defaultModel}（agy 默认）` : "agy 默认")}
+              </strong>
+              {!inlineEffort && (
+                <>
+                  ，档位 <strong className="font-mono">{effort}</strong>
+                </>
+              )}
+              。
+            </li>
+            <li>
+              仅发送下方预处理摘要包（<strong>{kbUsed} KB / ~{digest.budget.est_tokens} tokens</strong>），不包含任何对话原文、源码或密钥。
+            </li>
+            <li>
+              强制附加 <code className="font-mono">--mode plan --sandbox --disable-slash-commands --settings &apos;&#123;&quot;mcpServers&quot;:&#123;&#125;&#125;&apos;</code>，临时清空重型 MCP，只读且不落盘。
+            </li>
+          </ul>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={startingAi}
+              onClick={() => void handleRunAi()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+            >
+              {startingAi && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              确认授权并开始分析
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmOpen(false)}
+              className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs text-zinc-600 hover:bg-zinc-100 dark:border-white/15 dark:text-zinc-300 dark:hover:bg-white/[0.05]"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      )}
+
+      {runtime?.running && (
+        <div className="mt-3 flex items-center gap-2 rounded-lg border border-blue-500/30 bg-blue-500/10 px-3 py-2 text-xs text-blue-800 dark:text-blue-200">
+          <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+          <span>
+            正在运行一次性 `agy -p` 深度分析（范围：{runtime.running_scope ?? "-"}，已耗时 {elapsedSec}s）…
+          </span>
+        </div>
+      )}
+
+      {runtime?.last_error && !runtime.running && (
+        <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+          上次 AI 分析未完成：{runtime.last_error}
+        </div>
+      )}
+
+      {actionMsg && (
+        <div className="mt-3 flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+          {actionMsg}
+        </div>
+      )}
+
+      {error && (
+        <div className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+          操作失败：{error}
+        </div>
+      )}
+
+      {activeReport && (
+        <div className="mt-4 space-y-3 rounded-xl border border-blue-500/25 bg-blue-500/[0.03] p-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded bg-blue-600 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                  AI 深度报告
+                </span>
+                <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  预计可省 {activeReport.result.estimated_savings_pct}
+                </span>
+                <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  {fmtRelativeTs(activeReport.created_at)} ·{" "}
+                  {activeReport.model ? `${activeReport.model} · ` : ""}
+                  effort: {activeReport.effort} ·{" "}
+                  {(activeReport.duration_ms / 1000).toFixed(1)}s · 摘要 ~
+                  {activeReport.digest_est_tokens} tok
+                </span>
+              </div>
+              <p className="mt-1.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                {activeReport.result.headline}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {scopedHistory.length > 1 && (
+                <div className="inline-flex items-center gap-1">
+                  <History className="h-3.5 w-3.5 text-zinc-400" />
+                  <select
+                    value={activeReport.id}
+                    onChange={(e) => void handleSelectHistory(e.target.value)}
+                    className="rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11px] dark:border-white/10 dark:bg-[#1e222b]"
+                  >
+                    {scopedHistory.map((h) => (
+                      <option key={h.id} value={h.id}>
+                        {fmtRelativeTs(h.created_at)} ({h.model ? `${h.model} / ` : ""}
+                        {h.effort})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleCopyMarkdown()}
+                className="inline-flex items-center gap-1 rounded-md border border-zinc-200 px-2 py-1 text-[11px] text-zinc-600 hover:bg-zinc-50 dark:border-white/10 dark:text-zinc-300 dark:hover:bg-white/[0.05]"
+              >
+                {copiedKey === "markdown" ? (
+                  <Check className="h-3 w-3 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                {copiedKey === "markdown" ? "已复制" : "复制报告"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowMarkdown((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-md border border-zinc-200 px-2 py-1 text-[11px] text-zinc-600 hover:bg-zinc-50 dark:border-white/10 dark:text-zinc-300 dark:hover:bg-white/[0.05]"
+              >
+                {showMarkdown ? "收起正文" : "展开全文"}
+              </button>
+            </div>
+          </div>
+
+          {activeReport.result.root_causes.length > 0 && (
+            <div className="grid grid-cols-1 gap-2 lg:grid-cols-2">
+              {activeReport.result.root_causes.map((c, idx) => (
+                <div key={`${c.title}-${idx}`} className="card-muted px-3 py-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-zinc-900 dark:text-zinc-100">{c.title}</span>
+                    <span
+                      className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${severityBadge(
+                        c.severity
+                      )}`}
+                    >
+                      {c.impact}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-zinc-600 dark:text-zinc-400">{c.evidence}</p>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {activeReport.result.recommendations.length > 0 && (
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-200">
+                可执行优化建议 ({activeReport.result.recommendations.length})
+              </div>
+              <div className="space-y-2">
+                {activeReport.result.recommendations.map((rec, idx) => {
+                  const key = `${rec.title}-${idx}`;
+                  const canDisableMcp = rec.action_type === "disable_mcp" && Boolean(rec.action_target);
+                  const canApplyCompact =
+                    rec.action_type === "apply_compact" &&
+                    Boolean(rec.action_target && COMPACT_STRATEGIES.has(rec.action_target));
+                  const canCopyPrompt = Boolean(rec.copy_prompt);
+
+                  return (
+                    <div
+                      key={key}
+                      className="card-muted flex flex-wrap items-start justify-between gap-3 px-3.5 py-2.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="rounded bg-zinc-200/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-zinc-700 dark:bg-white/10 dark:text-zinc-200">
+                            P{rec.priority} · {rec.category}
+                          </span>
+                          <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                            {rec.title}
+                          </span>
+                          <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                            {rec.expected_gain}
+                          </span>
+                        </div>
+                        <p className="leading-relaxed text-zinc-600 dark:text-zinc-400">
+                          {rec.detail}
+                        </p>
+                      </div>
+
+                      <div className="shrink-0">
+                        {canDisableMcp && (
+                          <button
+                            type="button"
+                            disabled={applyingAction === key}
+                            onClick={() => void handleRecommendationAction(rec, key)}
+                            className="inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300"
+                          >
+                            <PowerOff className="h-3 w-3" />
+                            禁用 {rec.action_target}
+                          </button>
+                        )}
+                        {canApplyCompact && (
+                          <button
+                            type="button"
+                            disabled={applyingAction === key}
+                            onClick={() => void handleRecommendationAction(rec, key)}
+                            className="inline-flex items-center gap-1 rounded-md border border-blue-500/35 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-500/20 disabled:opacity-50 dark:text-blue-300"
+                          >
+                            <SlidersHorizontal className="h-3 w-3" />
+                            应用 {rec.action_target}
+                          </button>
+                        )}
+                        {!canDisableMcp && !canApplyCompact && canCopyPrompt && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRecommendationAction(rec, key)}
+                            className="inline-flex items-center gap-1 rounded-md border border-zinc-300 px-2.5 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 dark:border-white/15 dark:text-zinc-200 dark:hover:bg-white/[0.06]"
+                          >
+                            {copiedKey === key ? (
+                              <Check className="h-3 w-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            {copiedKey === key ? "已复制提示词" : "复制改造提示词"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {showMarkdown && activeReport.result.markdown_report && (
+            <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-200 bg-white p-3 font-sans text-xs leading-relaxed text-zinc-800 dark:border-white/10 dark:bg-zinc-950 dark:text-zinc-200">
+              {activeReport.result.markdown_report}
+            </pre>
+          )}
+        </div>
+      )}
+
+      {digest && (
+        <div className="mt-4 space-y-4">
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+            <div className="card-muted px-3 py-2.5">
+              <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                首轮固定前缀（中位 / P90）
+              </div>
+              <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                {fmtTokens(digest.overview.first_turn_prefix_median)} /{" "}
+                {fmtTokens(digest.overview.first_turn_prefix_p90)}
+              </div>
+            </div>
+            <div className="card-muted px-3 py-2.5">
+              <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                缓存冷启浪费（占比）
+              </div>
+              <div
+                className={`mt-0.5 font-mono text-sm font-semibold tabular-nums ${
+                  digest.cache_waste.share_of_input_pct >= 15
+                    ? "text-amber-600 dark:text-amber-400"
+                    : "text-zinc-900 dark:text-zinc-100"
+                }`}
+              >
+                {fmtTokens(digest.cache_waste.wasted_input_tokens)} (
+                {digest.cache_waste.share_of_input_pct.toFixed(1)}%)
+              </div>
+            </div>
+            <div className="card-muted px-3 py-2.5">
+              <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                高水位（≥150K）拖尾
+              </div>
+              <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                {digest.overview.high_water_tokens_pct.toFixed(1)}% ·{" "}
+                {digest.overview.high_water_requests} 次
+              </div>
+            </div>
+            <div className="card-muted px-3 py-2.5">
+              <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                闲置 MCP / 注入工具
+              </div>
+              <div
+                className={`mt-0.5 font-mono text-sm font-semibold tabular-nums ${
+                  digest.config.idle_mcp_tool_count >= 5
+                    ? "text-rose-600 dark:text-rose-400"
+                    : "text-emerald-600 dark:text-emerald-400"
+                }`}
+              >
+                {digest.config.idle_mcp_count} 个 · {digest.config.idle_mcp_tool_count} 工具
+              </div>
+            </div>
+            <div className="card-muted col-span-2 px-3 py-2.5 sm:col-span-1">
+              <div className="flex items-center justify-between gap-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                <span>当前自动压缩阈值</span>
+                {onOpenCompactConfig && (
+                  <button
+                    type="button"
+                    onClick={onOpenCompactConfig}
+                    className="inline-flex items-center gap-0.5 font-medium text-blue-600 hover:underline dark:text-blue-400"
+                  >
+                    去配置
+                    <ArrowUpRight className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+              {digest.config.compact ? (
+                <>
+                  <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                    {digest.config.compact.current_tokens
+                      ? fmtTokens(digest.config.compact.current_tokens)
+                      : "未覆盖"}
+                    <span className="ml-1.5 text-[11px] font-normal text-zinc-500 dark:text-zinc-400">
+                      推荐 {fmtTokens(digest.config.compact.recommended_balanced)}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-zinc-500 dark:text-zinc-400">
+                    自动调优：{digest.config.compact.auto_tune_enabled ? "已开启" : "未开启"}
+                  </div>
+                </>
+              ) : (
+                <div className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">暂无数据</div>
+              )}
+            </div>
+          </div>
+
+          {digest.findings.length > 0 ? (
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+                自动检测到的优化项 ({digest.findings.length})
+              </div>
+              <div className="grid grid-cols-1 gap-2 lg:grid-cols-2">
+                {digest.findings.map((f) => (
+                  <div
+                    key={f.id}
+                    className="card-muted flex flex-col justify-between gap-1.5 px-3.5 py-2.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                        <span>{f.title}</span>
+                      </div>
+                      <span
+                        className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${severityBadge(
+                          f.severity
+                        )}`}
+                      >
+                        {severityLabel(f.severity)}
+                      </span>
+                    </div>
+                    <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
+                      {f.detail}
+                    </p>
+                    <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                      <span>{f.metric}</span>
+                      {f.id === "compact_threshold_drift" && onOpenCompactConfig && (
+                        <button
+                          type="button"
+                          onClick={onOpenCompactConfig}
+                          className="inline-flex shrink-0 items-center gap-0.5 font-sans font-medium text-blue-600 hover:underline dark:text-blue-400"
+                        >
+                          前往自动压缩配置
+                          <ArrowUpRight className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="card-muted flex items-center gap-2 px-3.5 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              当前窗口内未触发高消耗异常阈值，配置与上下文水位整体健康。
+            </div>
+          )}
+
+          {mode === "session" && digest.phase_blocks.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+                阶段折叠拆解（{digest.overview.root_sessions} 主会话 +{" "}
+                {digest.overview.subagent_sessions} 子代理，合计 {digest.overview.requests} 次请求）
+              </div>
+              <div className="overflow-x-auto rounded-lg border border-zinc-200 dark:border-white/[0.08]">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-zinc-50 text-zinc-500 dark:bg-white/[0.03] dark:text-zinc-400">
+                    <tr>
+                      <th className="px-3 py-1.5">阶段</th>
+                      <th className="px-2.5 py-1.5">模型档位</th>
+                      <th className="px-2.5 py-1.5 text-right">请求</th>
+                      <th className="px-2.5 py-1.5 text-right">非缓存输入</th>
+                      <th className="px-2.5 py-1.5 text-right">缓存读</th>
+                      <th className="px-2.5 py-1.5 text-right">输出</th>
+                      <th className="px-2.5 py-1.5 text-right">总 Tokens</th>
+                      <th className="px-3 py-1.5 text-right">5h 扣减</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-100 font-mono tabular-nums dark:divide-white/[0.06]">
+                    {digest.phase_blocks.map((p, idx) => (
+                      <tr key={`${p.label}-${idx}`}>
+                        <td className="px-3 py-1.5 font-sans font-medium text-zinc-800 dark:text-zinc-200">
+                          {p.label}
+                        </td>
+                        <td className="px-2.5 py-1.5 text-zinc-600 dark:text-zinc-300">
+                          {p.model_variant}
+                        </td>
+                        <td className="px-2.5 py-1.5 text-right">{p.requests}</td>
+                        <td className="px-2.5 py-1.5 text-right">{fmtTokens(p.input_tokens)}</td>
+                        <td className="px-2.5 py-1.5 text-right">
+                          {fmtTokens(p.cache_read_tokens)}
+                        </td>
+                        <td className="px-2.5 py-1.5 text-right">{fmtTokens(p.output_tokens)}</td>
+                        <td className="px-2.5 py-1.5 text-right font-semibold">
+                          {fmtTokens(p.total_tokens)}
+                        </td>
+                        <td className="px-3 py-1.5 text-right text-amber-600 dark:text-amber-400">
+                          {p.quota_5h_drop_pct !== null ? `-${p.quota_5h_drop_pct.toFixed(1)}%` : "-"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            {idleMcps.length > 0 && (
+              <div className="card-muted p-3">
+                <div className="mb-2 flex items-center justify-between text-xs">
+                  <span className="font-semibold text-zinc-800 dark:text-zinc-200">
+                    闲置已启用 MCP（0 调用）
+                  </span>
+                  <span className="text-[11px] text-zinc-500">可一键禁用以瘦身系统前缀</span>
+                </div>
+                <div className="space-y-1.5">
+                  {idleMcps.slice(0, 6).map((m) => (
+                    <div
+                      key={m.name}
+                      className="flex items-center justify-between gap-2 rounded-md bg-white/70 px-2.5 py-1.5 text-xs dark:bg-white/[0.03]"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-mono font-medium text-zinc-900 dark:text-zinc-100">
+                          {m.name}
+                        </span>
+                        <span className="ml-2 text-[11px] text-zinc-500">
+                          {m.tool_count} 个工具声明
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={disablingMcp === m.name}
+                        onClick={() => void handleDisableMcp(m.name)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-700 transition hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300"
+                      >
+                        <PowerOff className="h-3 w-3" />
+                        {disablingMcp === m.name ? "禁用中…" : "一键禁用"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {digest.repeated_reads.length > 0 && (
+              <div className="card-muted p-3">
+                <div className="mb-2 flex items-center justify-between text-xs">
+                  <span className="font-semibold text-zinc-800 dark:text-zinc-200">
+                    重复读盘热点 Top {digest.repeated_reads.length}
+                  </span>
+                  {digest.config.context_mode_max_read_bytes !== null && (
+                    <span className="font-mono text-[11px] text-zinc-500">
+                      maxReadBytes: {digest.config.context_mode_max_read_bytes}B
+                    </span>
+                  )}
+                </div>
+                <div className="space-y-1.5">
+                  {digest.repeated_reads.slice(0, 6).map((r) => (
+                    <div key={r.path} className="flex items-center justify-between gap-2 text-xs">
+                      <span className="truncate font-mono text-zinc-700 dark:text-zinc-300">
+                        {r.path}
+                      </span>
+                      <span className="shrink-0 font-mono text-[11px] tabular-nums text-zinc-500">
+                        {r.read_count} 次 · {r.distinct_conversations} 会话
+                        {r.avg_line_span !== null ? ` · 均 ${r.avg_line_span} 行` : ""}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {mode === "global" && digest.session_trees.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-xs font-semibold text-zinc-600 dark:text-zinc-300">
+                高消耗会话树 Top {digest.session_trees.length}（已合并子代理）
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {digest.session_trees.map((t) => (
+                  <button
+                    key={t.root_conversation_id}
+                    type="button"
+                    onClick={() => onInspectSession?.(t.root_conversation_id)}
+                    className="card-muted group flex flex-col justify-between gap-1.5 px-3 py-2.5 text-left transition hover:border-blue-500/40"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs font-semibold text-zinc-900 group-hover:text-blue-600 dark:text-zinc-100 dark:group-hover:text-blue-400">
+                        {t.title}
+                      </span>
+                      <span className="shrink-0 font-mono text-xs font-bold tabular-nums text-zinc-900 dark:text-zinc-100">
+                        {fmtTokens(t.total_tokens)}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[11px] tabular-nums text-zinc-500">
+                      {t.requests} 次 · {t.subagent_count} 子代理 · 命中{" "}
+                      {t.cache_hit_rate_pct.toFixed(0)}%
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200/80 pt-3 text-xs dark:border-white/[0.08]">
+            <div className="flex flex-wrap items-center gap-2 text-zinc-500 dark:text-zinc-400">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              <span>
+                预处理摘要包：
+                <strong className="font-mono text-zinc-800 dark:text-zinc-200">
+                  {kbUsed} / {kbMax} KB
+                </strong>
+                （预估{" "}
+                <strong className="font-mono text-zinc-800 dark:text-zinc-200">
+                  ~{digest.budget.est_tokens} tokens
+                </strong>
+                ，0 条对话原文）
+              </span>
+              {digest.budget.truncated && (
+                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
+                  已按预算裁剪 {digest.budget.omitted_items} 项低优明细
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCopyDigest()}
+                className="inline-flex items-center gap-1 rounded-md border border-zinc-200 px-2 py-1 text-[11px] text-zinc-600 transition hover:bg-zinc-50 dark:border-white/10 dark:text-zinc-300 dark:hover:bg-white/[0.05]"
+              >
+                {copiedJson ? (
+                  <Check className="h-3 w-3 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                {copiedJson ? "已复制 JSON" : "复制摘要 JSON"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowRaw((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-md border border-zinc-200 px-2 py-1 text-[11px] text-zinc-600 transition hover:bg-zinc-50 dark:border-white/10 dark:text-zinc-300 dark:hover:bg-white/[0.05]"
+              >
+                <Code2 className="h-3 w-3" />
+                {showRaw ? (
+                  <ChevronDown className="h-3 w-3" />
+                ) : (
+                  <ChevronRight className="h-3 w-3" />
+                )}
+                预览摘要包
+              </button>
+            </div>
+          </div>
+
+          {showRaw && (
+            <pre className="max-h-72 overflow-auto rounded-lg border border-zinc-200 bg-zinc-950 p-3 font-mono text-[11px] leading-relaxed text-zinc-200 dark:border-white/10">
+              {JSON.stringify(digest, null, 2)}
+            </pre>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
