@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Plus, Save, Trash2, X } from "lucide-react";
 import { AgyEnvVar, AgyShellHook, CompactAnalysis, api } from "../../api";
 import { CompactAdvisorCard } from "./CompactAdvisorCard";
+import { pushToast } from "../../lib/toast";
 import { SectionCard, dangerBtn, errMsg, ghostBtn, inputCls, primaryBtn } from "./shared";
 
 export const COMPACT_VAR = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
@@ -80,6 +81,9 @@ export function EnvSection({
       flashTimerRef.current = null;
     }
     setFlash(next);
+    if (next) {
+      pushToast(next.kind === "ok" ? "ok" : "error", next.text);
+    }
     if (next?.kind === "ok") {
       flashTimerRef.current = window.setTimeout(() => {
         setFlash(null);

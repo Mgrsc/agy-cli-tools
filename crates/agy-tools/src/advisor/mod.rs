@@ -180,6 +180,8 @@ pub struct SkillFootprintRow {
 pub struct CompactDigestSummary {
     pub current_tokens: Option<u64>,
     pub recommended_balanced: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_strategy: Option<String>,
     pub auto_tune_enabled: bool,
     pub quota_knee_tokens: Option<u64>,
     pub window_warning_count: usize,

@@ -944,6 +944,7 @@ export interface AdvisorDigest {
     compact: {
       current_tokens: number | null;
       recommended_balanced: number;
+      active_strategy?: string | null;
       auto_tune_enabled: boolean;
       quota_knee_tokens: number | null;
       window_warning_count: number;

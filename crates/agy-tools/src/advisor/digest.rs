@@ -1088,9 +1088,22 @@ fn build_config_footprint(
             .current_override
             .as_deref()
             .and_then(parse_absolute_compact_tokens);
+        let active_strategy = current_tokens.and_then(|cur| {
+            if c.strategies
+                .iter()
+                .any(|s| s.id == c.auto_tune.strategy && s.tokens == cur)
+            {
+                return Some(c.auto_tune.strategy.clone());
+            }
+            c.strategies
+                .iter()
+                .find(|s| s.tokens == cur)
+                .map(|s| s.id.clone())
+        });
         CompactDigestSummary {
             current_tokens,
             recommended_balanced: balanced,
+            active_strategy,
             auto_tune_enabled: c.auto_tune.enabled,
             quota_knee_tokens: c.quota_knee_tokens,
             window_warning_count: usize::from(c.window_warning.is_some()),

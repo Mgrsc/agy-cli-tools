@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { Check, CloudDownload, Pencil, RotateCcw, X } from "lucide-react";
+import { Check, CloudDownload, Loader2, Pencil, RotateCcw, X } from "lucide-react";
 import { ModelPrice, PricingModelEntry, PricingOverview, api, fmtTokens } from "../api";
+import { pushToast } from "../lib/toast";
 
 interface PricingViewProps {
   onPricingUpdated: () => void;
@@ -9,12 +10,20 @@ interface PricingViewProps {
 export function PricingView({ onPricingUpdated }: PricingViewProps) {
   const [data, setData] = useState<PricingOverview | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [busyModel, setBusyModel] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState({ input: "0", cacheRead: "0", output: "0" });
 
   const load = () => {
-    api.pricing().then(setData);
+    api
+      .pricing()
+      .then(setData)
+      .catch((e) => {
+        const msg = `加载模型价格失败：${e instanceof Error ? e.message : String(e)}`;
+        setMessage(msg);
+        pushToast("error", msg);
+      });
   };
 
   useEffect(() => {
@@ -26,11 +35,15 @@ export function PricingView({ onPricingUpdated }: PricingViewProps) {
     setMessage(null);
     try {
       const res = await api.syncPricing();
-      setMessage(`已同步 ${res.model_count} 个公开模型价格（来源：${res.source_url}）`);
+      const msg = `已同步 ${res.model_count} 个公开模型价格（来源：${res.source_url}）`;
+      setMessage(msg);
+      pushToast("ok", msg);
       load();
       onPricingUpdated();
     } catch (e) {
-      setMessage(`同步失败：${e instanceof Error ? e.message : String(e)}`);
+      const msg = `同步失败：${e instanceof Error ? e.message : String(e)}`;
+      setMessage(msg);
+      pushToast("error", msg);
     } finally {
       setSyncing(false);
     }
@@ -60,7 +73,9 @@ export function PricingView({ onPricingUpdated }: PricingViewProps) {
       cacheRead < 0 ||
       output < 0
     ) {
-      setMessage("价格必须为非负有效数字");
+      const msg = "价格必须为非负有效数字";
+      setMessage(msg);
+      pushToast("error", msg);
       return;
     }
     const existing = data?.observed_models.find((m) => m.model === model)?.price;
@@ -72,21 +87,38 @@ export function PricingView({ onPricingUpdated }: PricingViewProps) {
       output_per_million: output,
       note: "Custom override from dashboard",
     };
+    setBusyModel(model);
     try {
       setMessage(null);
       await api.setCustomPrice(model, price);
       setEditing(null);
+      pushToast("ok", `已保存 ${model} 自定义单价`);
       load();
       onPricingUpdated();
     } catch (e) {
-      setMessage(`保存失败：${e instanceof Error ? e.message : String(e)}`);
+      const msg = `保存失败：${e instanceof Error ? e.message : String(e)}`;
+      setMessage(msg);
+      pushToast("error", msg);
+    } finally {
+      setBusyModel(null);
     }
   };
 
   const resetCustom = async (model: string) => {
-    await api.deleteCustomPrice(model);
-    load();
-    onPricingUpdated();
+    setBusyModel(model);
+    try {
+      setMessage(null);
+      await api.deleteCustomPrice(model);
+      pushToast("ok", `已恢复 ${model} 默认价格`);
+      load();
+      onPricingUpdated();
+    } catch (e) {
+      const msg = `恢复默认价格失败：${e instanceof Error ? e.message : String(e)}`;
+      setMessage(msg);
+      pushToast("error", msg);
+    } finally {
+      setBusyModel(null);
+    }
   };
 
   return (
@@ -200,15 +232,21 @@ export function PricingView({ onPricingUpdated }: PricingViewProps) {
                       {isEditing ? (
                         <div className="inline-flex gap-1.5">
                           <button
-                            onClick={() => saveEdit(m.model)}
-                            className="flex h-8 w-8 items-center justify-center rounded-lg bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-white"
+                            disabled={busyModel === m.model}
+                            onClick={() => void saveEdit(m.model)}
+                            className="flex h-8 w-8 items-center justify-center rounded-lg bg-zinc-900 text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-white"
                             title="保存"
                           >
-                            <Check className="h-4 w-4" />
+                            {busyModel === m.model ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Check className="h-4 w-4" />
+                            )}
                           </button>
                           <button
+                            disabled={busyModel === m.model}
                             onClick={() => setEditing(null)}
-                            className="flex h-8 w-8 items-center justify-center rounded-lg bg-gray-100 text-gray-600 dark:bg-white/10 dark:text-gray-300"
+                            className="flex h-8 w-8 items-center justify-center rounded-lg bg-gray-100 text-gray-600 disabled:opacity-50 dark:bg-white/10 dark:text-gray-300"
                             title="取消"
                           >
                             <X className="h-4 w-4" />
@@ -217,19 +255,25 @@ export function PricingView({ onPricingUpdated }: PricingViewProps) {
                       ) : (
                         <div className="inline-flex gap-1.5">
                           <button
+                            disabled={busyModel === m.model}
                             onClick={() => startEdit(m)}
-                            className="flex h-8 w-8 items-center justify-center rounded-lg border border-gray-200 text-gray-500 transition hover:bg-gray-50 hover:text-gray-900 dark:border-white/10 dark:hover:bg-white/10"
+                            className="flex h-8 w-8 items-center justify-center rounded-lg border border-gray-200 text-gray-500 transition hover:bg-gray-50 hover:text-gray-900 disabled:opacity-50 dark:border-white/10 dark:hover:bg-white/10"
                             title="自定义单价"
                           >
                             <Pencil className="h-3.5 w-3.5" />
                           </button>
                           {m.resolved_source === "custom" && (
                             <button
-                              onClick={() => resetCustom(m.model)}
-                              className="flex h-8 w-8 items-center justify-center rounded-lg border border-gray-200 text-gray-500 transition hover:border-rose-500/30 hover:text-rose-500 dark:border-white/10"
+                              disabled={busyModel === m.model}
+                              onClick={() => void resetCustom(m.model)}
+                              className="flex h-8 w-8 items-center justify-center rounded-lg border border-gray-200 text-gray-500 transition hover:border-rose-500/30 hover:text-rose-500 disabled:opacity-50 dark:border-white/10"
                               title="恢复默认价格"
                             >
-                              <RotateCcw className="h-3.5 w-3.5" />
+                              {busyModel === m.model ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <RotateCcw className="h-3.5 w-3.5" />
+                              )}
                             </button>
                           )}
                         </div>

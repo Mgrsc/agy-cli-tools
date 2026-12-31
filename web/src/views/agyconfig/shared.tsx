@@ -2,6 +2,7 @@ import { ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { GitCompare, History, X } from "lucide-react";
 import { AgyBackup, AgyBackupKind, api } from "../../api";
 import { diffLines } from "../../lib/diff";
+import { pushToast } from "../../lib/toast";
 
 export const inputCls =
   "h-9 w-full rounded-lg border border-gray-200 bg-white px-3 text-sm text-gray-900 outline-none transition focus:border-zinc-500 focus:ring-2 focus:ring-zinc-500/15 dark:border-white/10 dark:bg-white/[0.04] dark:text-gray-100 dark:focus:border-zinc-400";
@@ -50,8 +51,15 @@ export function Notice({ flash }: { flash: Flash | null }) {
 
 export function useFlash() {
   const [flash, setFlash] = useState<Flash | null>(null);
-  const ok = useCallback((text: string) => setFlash({ kind: "ok", text }), []);
-  const fail = useCallback((e: unknown) => setFlash({ kind: "error", text: errMsg(e) }), []);
+  const ok = useCallback((text: string) => {
+    setFlash({ kind: "ok", text });
+    pushToast("ok", text);
+  }, []);
+  const fail = useCallback((e: unknown) => {
+    const text = errMsg(e);
+    setFlash({ kind: "error", text });
+    pushToast("error", text);
+  }, []);
   const clear = useCallback(() => setFlash(null), []);
   return { flash, ok, fail, clear };
 }

@@ -24,6 +24,7 @@ import { EChart } from "../components/EChart";
 import { TokenAdvisorPanel } from "../components/TokenAdvisorPanel";
 import { VariantBadge } from "../components/VariantBadge";
 import { copyText } from "../lib/clipboard";
+import { pushToast } from "../lib/toast";
 
 interface SessionsViewProps {
   filter: FilterState;
@@ -485,8 +486,12 @@ export function SessionsView({
                         onClick={() => {
                           void copyText(`agy --resume ${detail.session.conversation_id}`).then(
                             (ok) => {
-                              if (!ok) return;
+                              if (!ok) {
+                                pushToast("error", "复制失败，请检查浏览器剪贴板权限");
+                                return;
+                              }
                               setCopiedResume(true);
+                              pushToast("ok", "已复制恢复会话命令");
                               window.setTimeout(() => setCopiedResume(false), 1800);
                             }
                           );

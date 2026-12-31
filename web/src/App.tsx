@@ -41,6 +41,7 @@ import { PricingView } from "./views/PricingView";
 import { StatuslineView } from "./views/StatuslineView";
 import { AgyConfigFocus, AgyConfigView } from "./views/AgyConfigView";
 import { TokenAdvisorPanel } from "./components/TokenAdvisorPanel";
+import { ToastHost } from "./components/ToastHost";
 import { previousRange } from "./lib/period";
 import {
   DEFAULT_RANGE,
@@ -841,6 +842,7 @@ export function App() {
           )}
         </main>
       </div>
+      <ToastHost />
     </div>
   );
 }

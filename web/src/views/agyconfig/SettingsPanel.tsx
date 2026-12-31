@@ -10,6 +10,7 @@ import {
 } from "../../api";
 import { COMPACT_VAR, EnvSection } from "./EnvSection";
 import { ModelCombobox } from "./ModelCombobox";
+import { pushToast } from "../../lib/toast";
 import {
   Badge,
   BackupsList,
@@ -441,6 +442,9 @@ export function SettingsPanel({
       flashTimerRef.current = null;
     }
     setFlash(next);
+    if (next) {
+      pushToast(next.kind === "ok" ? "ok" : "error", next.text);
+    }
     if (next?.kind === "ok") {
       flashTimerRef.current = window.setTimeout(() => {
         setFlash(null);

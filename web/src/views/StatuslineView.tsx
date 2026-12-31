@@ -25,6 +25,7 @@ import {
   api,
 } from "../api";
 import { copyText } from "../lib/clipboard";
+import { pushToast } from "../lib/toast";
 
 type ScenarioId = "wide" | "standard" | "narrow" | "alert" | "live";
 type ConfigTab = "layout" | "appearance" | "thresholds";
@@ -365,8 +366,11 @@ export function StatuslineView() {
       setDraft(res.config);
       setAgyEnabledDraft(res.agy_enabled);
       setToast("已保存，终端下次刷新生效");
+      pushToast("ok", "已保存，终端下次刷新生效");
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(msg);
+      pushToast("error", `保存失败：${msg}`);
     } finally {
       setSaving(false);
     }
@@ -388,6 +392,7 @@ export function StatuslineView() {
     setDraft(serverData.config);
     setAgyEnabledDraft(serverData.agy_enabled);
     setToast("已撤销未保存修改");
+    pushToast("info", "已撤销未保存修改");
   };
 
   const handleReset = async () => {
@@ -400,8 +405,11 @@ export function StatuslineView() {
       setDraft(res.config);
       setAgyEnabledDraft(res.agy_enabled);
       setToast("已恢复默认配置");
+      pushToast("ok", "已恢复默认配置");
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(msg);
+      pushToast("error", `恢复默认失败：${msg}`);
     } finally {
       setResetting(false);
     }
@@ -499,9 +507,11 @@ export function StatuslineView() {
     if (!draft) return;
     if (await copyText(JSON.stringify(draft, null, 2))) {
       setCopiedJson(true);
+      pushToast("ok", "已复制状态栏 JSON 配置");
       window.setTimeout(() => setCopiedJson(false), 1800);
     } else {
       setError("复制失败，请手动选中复制");
+      pushToast("error", "复制失败，请手动选中复制");
     }
   };
 

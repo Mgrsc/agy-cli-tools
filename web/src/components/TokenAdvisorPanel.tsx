@@ -30,6 +30,7 @@ import {
   fmtTokens,
 } from "../api";
 import { copyText } from "../lib/clipboard";
+import { pushToast } from "../lib/toast";
 import { ModelCombobox } from "../views/agyconfig/ModelCombobox";
 
 interface TokenAdvisorPanelProps {
@@ -357,10 +358,14 @@ export function TokenAdvisorPanel({
     setActionMsg("");
     try {
       await api.agySetMcpEnabled(name, false);
-      setActionMsg(`已禁用 MCP: ${name}`);
+      const msg = `已禁用 MCP: ${name}`;
+      setActionMsg(msg);
+      pushToast("ok", msg);
       await loadDigest();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(msg);
+      pushToast("error", `禁用 MCP 失败：${msg}`);
     } finally {
       setDisablingMcp(null);
     }
@@ -429,12 +434,15 @@ export function TokenAdvisorPanel({
       try {
         await api.agySetMcpEnabled(rec.action_target, false);
         setAppliedActions((prev) => ({ ...prev, [key]: true }));
-        setActionMsg(`已一键禁用 MCP：${rec.action_target}`);
+        const msg = `已一键禁用 MCP：${rec.action_target}`;
+        setActionMsg(msg);
+        pushToast("ok", msg);
         await loadDigest();
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         setRecErrors((prev) => ({ ...prev, [key]: msg }));
         setError(msg);
+        pushToast("error", `禁用 MCP 失败：${msg}`);
       } finally {
         setApplyingAction(null);
       }
@@ -450,12 +458,15 @@ export function TokenAdvisorPanel({
       try {
         await api.agyCompactApply(rec.action_target);
         setAppliedActions((prev) => ({ ...prev, [key]: true }));
-        setActionMsg(`已一键应用自动压缩策略：${rec.action_target}`);
+        const msg = `已一键应用自动压缩策略：${rec.action_target}`;
+        setActionMsg(msg);
+        pushToast("ok", msg);
         await loadDigest();
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         setRecErrors((prev) => ({ ...prev, [key]: msg }));
         setError(msg);
+        pushToast("error", `应用压缩策略失败：${msg}`);
       } finally {
         setApplyingAction(null);
       }
@@ -466,12 +477,14 @@ export function TokenAdvisorPanel({
     const ok = await copyText(textToCopy);
     if (ok) {
       setCopiedKey(key);
+      pushToast("ok", rec.copy_prompt ? "已复制改造提示词" : "已复制建议内容");
       window.setTimeout(() => setCopiedKey(null), 1800);
     } else {
       setCopiedKey(null);
       const msg = "复制失败，请检查浏览器剪贴板权限";
       setRecErrors((prev) => ({ ...prev, [key]: msg }));
       setError(msg);
+      pushToast("error", msg);
     }
   };
 
@@ -480,10 +493,13 @@ export function TokenAdvisorPanel({
     const ok = await copyText(JSON.stringify(digest, null, 2));
     if (ok) {
       setCopiedJson(true);
+      pushToast("ok", "已复制脱敏摘要 JSON");
       window.setTimeout(() => setCopiedJson(false), 1800);
     } else {
       setCopiedJson(false);
-      setError("复制摘要失败，请检查浏览器剪贴板权限");
+      const msg = "复制摘要失败，请检查浏览器剪贴板权限";
+      setError(msg);
+      pushToast("error", msg);
     }
   };
 
@@ -509,10 +525,13 @@ export function TokenAdvisorPanel({
     const ok = await copyText(content);
     if (ok) {
       setCopiedKey("markdown");
+      pushToast("ok", "已复制完整分析报告");
       window.setTimeout(() => setCopiedKey(null), 1800);
     } else {
       setCopiedKey(null);
-      setError("复制报告失败，请检查浏览器剪贴板权限");
+      const msg = "复制报告失败，请检查浏览器剪贴板权限";
+      setError(msg);
+      pushToast("error", msg);
     }
   };
 
@@ -1053,7 +1072,11 @@ export function TokenAdvisorPanel({
                         const isMcpAlreadyDisabled = Boolean(
                           canDisableMcp && (appliedActions[key] || (mcpEntry && !mcpEntry.enabled))
                         );
-                        const isCompactApplied = Boolean(canApplyCompact && appliedActions[key]);
+                        const isCompactApplied = Boolean(
+                          canApplyCompact &&
+                            (appliedActions[key] ||
+                              digest?.config.compact?.active_strategy === rec.action_target)
+                        );
                         const recErr = recErrors[key];
                         const { lead, steps } = splitDetailSteps(rec.detail);
 

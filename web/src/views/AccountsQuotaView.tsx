@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { VaultAccount, VaultOverviewResponse, api, fmtRelativeTs } from "../api";
 import { copyText } from "../lib/clipboard";
+import { pushToast } from "../lib/toast";
 import { ImportAccountModal, OAuthAccountModal } from "../components/quota/AccountModals";
 import {
   ImageQuotaRows,
@@ -315,6 +316,7 @@ export function AccountsQuotaView({
 
   const showToast = (kind: "ok" | "err", text: string) => {
     setNotice({ kind, text });
+    pushToast(kind === "ok" ? "ok" : "error", text);
   };
 
   const toggleExpanded = (id: string) => {
