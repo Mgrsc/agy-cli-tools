@@ -1,7 +1,8 @@
 use crate::advisor::{
     enforce_digest_budget, redact_text, truncate_chars, AdvisorDigest, AdvisorDigestRequest,
     AdvisorScope, AdvisorScopeKind, CacheMissSample, CacheWasteSummary, CompactDigestSummary,
-    ConfigFootprint, DeterministicFinding, McpUtilizationRow, OverviewMetrics, RepeatedReadHotspot,
+    CompactStrategyDigest, ConfigFootprint, DeterministicFinding, McpUtilizationRow, OverviewMetrics,
+    RepeatedReadHotspot,
     RulesFootprint, RulesOutlineSection, SessionPhaseBlock, SessionTreeHotspot, SkillFootprintRow,
     SubagentHotspot, ToolErrorHotspot, VariantEfficiencyRow, DEFAULT_GLOBAL_DAYS,
     GLOBAL_DIGEST_MAX_BYTES, MAX_GLOBAL_DAYS, MIN_GLOBAL_DAYS, SESSION_DIGEST_MAX_BYTES,
@@ -19,6 +20,8 @@ use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SECONDS_PER_DAY: i64 = 86_400;
+const RECENT_TREND_DAYS: i64 = 7;
+const RECENT_CONFIG_CHANGE_SECS: i64 = 24 * 3_600;
 const HIGH_WATER_CONTEXT_TOKENS: u64 = 150_000;
 const IDLE_GAP_SECS: i64 = 300;
 const OVERNIGHT_GAP_SECS: i64 = 14_400;
@@ -106,7 +109,8 @@ pub fn build_advisor_digest(
         };
 
     let overview = compute_overview(&sessions_map, &requests);
-    let variant_efficiency = compute_variant_efficiency(&requests, overview.total_tokens);
+    let variant_efficiency =
+        compute_variant_efficiency(&sessions_map, &requests, overview.total_tokens, now_ts);
     let cache_waste = compute_cache_waste(&requests, overview.input_tokens);
 
     let (session_trees, phase_blocks, top_subagents) = match scope.kind {
@@ -130,6 +134,7 @@ pub fn build_advisor_digest(
     let config = build_config_footprint(conn, cfg, &mcp_utilization);
 
     let findings = build_deterministic_findings(
+        now_ts,
         &overview,
         &variant_efficiency,
         &cache_waste,
@@ -173,6 +178,8 @@ type ScopeLoadResult = (
 #[derive(Default)]
 struct VariantAccum {
     requests: u64,
+    subagent_requests: u64,
+    recent_7d_requests: u64,
     input_tokens: u64,
     cache_read_tokens: u64,
     output_tokens: u64,
@@ -186,7 +193,7 @@ fn load_global_scope(
     _home: Option<&str>,
 ) -> Result<ScopeLoadResult> {
     let mut req_stmt = conn.prepare(
-        "SELECT conversation_id, step_index, created_ts, model_family, model_variant,
+        "SELECT conversation_id, step_index, created_ts, model, model_family, model_variant,
                 input_tokens, cache_read_tokens, output_tokens, total_tokens
          FROM requests
          WHERE has_tokens = 1 AND created_ts >= ?1
@@ -194,16 +201,19 @@ fn load_global_scope(
     )?;
     let requests: Vec<RawRequest> = req_stmt
         .query_map(params![cutoff_ts], |r| {
+            let model: String = r.get(3)?;
+            let model_family: String = r.get(4)?;
+            let raw_variant: String = r.get(5)?;
             Ok(RawRequest {
                 conversation_id: r.get(0)?,
                 step_index: r.get(1)?,
                 created_ts: r.get(2)?,
-                model_family: r.get(3)?,
-                model_variant: r.get(4)?,
-                input_tokens: r.get::<_, i64>(5)?.max(0) as u64,
-                cache_read_tokens: r.get::<_, i64>(6)?.max(0) as u64,
-                output_tokens: r.get::<_, i64>(7)?.max(0) as u64,
-                total_tokens: r.get::<_, i64>(8)?.max(0) as u64,
+                model_variant: resolve_model_variant(&model, &model_family, &raw_variant),
+                model_family,
+                input_tokens: r.get::<_, i64>(6)?.max(0) as u64,
+                cache_read_tokens: r.get::<_, i64>(7)?.max(0) as u64,
+                output_tokens: r.get::<_, i64>(8)?.max(0) as u64,
+                total_tokens: r.get::<_, i64>(9)?.max(0) as u64,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -286,7 +296,7 @@ fn load_session_tree_scope(
 
     let placeholders = vec!["?"; tree_ids.len()].join(",");
     let req_sql = format!(
-        "SELECT conversation_id, step_index, created_ts, model_family, model_variant,
+        "SELECT conversation_id, step_index, created_ts, model, model_family, model_variant,
                 input_tokens, cache_read_tokens, output_tokens, total_tokens
          FROM requests
          WHERE has_tokens = 1 AND conversation_id IN ({placeholders})
@@ -295,16 +305,19 @@ fn load_session_tree_scope(
     let mut req_stmt = conn.prepare(&req_sql)?;
     let requests: Vec<RawRequest> = req_stmt
         .query_map(rusqlite::params_from_iter(tree_ids.iter()), |r| {
+            let model: String = r.get(3)?;
+            let model_family: String = r.get(4)?;
+            let raw_variant: String = r.get(5)?;
             Ok(RawRequest {
                 conversation_id: r.get(0)?,
                 step_index: r.get(1)?,
                 created_ts: r.get(2)?,
-                model_family: r.get(3)?,
-                model_variant: r.get(4)?,
-                input_tokens: r.get::<_, i64>(5)?.max(0) as u64,
-                cache_read_tokens: r.get::<_, i64>(6)?.max(0) as u64,
-                output_tokens: r.get::<_, i64>(7)?.max(0) as u64,
-                total_tokens: r.get::<_, i64>(8)?.max(0) as u64,
+                model_variant: resolve_model_variant(&model, &model_family, &raw_variant),
+                model_family,
+                input_tokens: r.get::<_, i64>(6)?.max(0) as u64,
+                cache_read_tokens: r.get::<_, i64>(7)?.max(0) as u64,
+                output_tokens: r.get::<_, i64>(8)?.max(0) as u64,
+                total_tokens: r.get::<_, i64>(9)?.max(0) as u64,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -475,9 +488,12 @@ fn compute_overview(
 }
 
 fn compute_variant_efficiency(
+    sessions: &HashMap<String, SessionMeta>,
     requests: &[RawRequest],
     grand_total: u64,
+    now_ts: i64,
 ) -> Vec<VariantEfficiencyRow> {
+    let recent_cutoff = now_ts.saturating_sub(RECENT_TREND_DAYS * SECONDS_PER_DAY);
     let mut map: HashMap<(String, String), VariantAccum> = HashMap::new();
     for r in requests {
         let fam = if r.model_family.is_empty() {
@@ -492,6 +508,12 @@ fn compute_variant_efficiency(
         };
         let e = map.entry((fam, var)).or_default();
         e.requests += 1;
+        if is_subagent(sessions.get(&r.conversation_id)) {
+            e.subagent_requests += 1;
+        }
+        if r.created_ts >= recent_cutoff {
+            e.recent_7d_requests += 1;
+        }
         e.input_tokens += r.input_tokens;
         e.cache_read_tokens += r.cache_read_tokens;
         e.output_tokens += r.output_tokens;
@@ -504,6 +526,8 @@ fn compute_variant_efficiency(
             model_family: fam,
             model_variant: var,
             requests: acc.requests,
+            subagent_requests: acc.subagent_requests,
+            recent_7d_requests: acc.recent_7d_requests,
             input_tokens: acc.input_tokens,
             cache_read_tokens: acc.cache_read_tokens,
             output_tokens: acc.output_tokens,
@@ -553,13 +577,15 @@ fn compute_cache_waste(requests: &[RawRequest], total_input: u64) -> CacheWasteS
             let reason = if gap >= OVERNIGHT_GAP_SECS {
                 summary.overnight_resume_misses += 1;
                 "overnight_resume"
-            } else if switched {
-                summary.model_switch_misses += 1;
-                "model_switch"
             } else if gap >= IDLE_GAP_SECS {
                 summary.idle_gap_misses += 1;
                 "idle_gap"
+            } else if switched {
+                summary.model_switch_misses += 1;
+                "model_switch"
             } else {
+                summary.short_gap_misses += 1;
+                summary.short_gap_wasted_tokens += curr.input_tokens;
                 continue;
             };
 
@@ -915,17 +941,48 @@ fn compute_mcp_utilization(
     rows
 }
 
+fn resolve_model_variant(model: &str, model_family: &str, model_variant: &str) -> String {
+    let trimmed = model_variant.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let m = model.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return String::new();
+    }
+    const KNOWN_VARIANTS: &[&str] = &["xhigh", "medium", "minimal", "high", "low", "max"];
+    for variant in KNOWN_VARIANTS {
+        if m.ends_with(&format!("-{variant}"))
+            || m.ends_with(&format!("_{variant}"))
+            || m.ends_with(&format!("({variant})"))
+            || m.ends_with(&format!(" {variant}"))
+        {
+            return (*variant).to_string();
+        }
+    }
+    let fam = model_family.trim().to_ascii_lowercase();
+    if !fam.is_empty() {
+        if let Some(rest) = m.strip_prefix(&fam) {
+            let rest = rest.trim_start_matches(['-', '_', ' ']);
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 fn extract_mcp_server(tool_name: &str, args_preview: &str, known_names: &[String]) -> Option<String> {
     if tool_name == "call_mcp_tool" {
         if let Some(srv) = extract_json_string_field(args_preview, "ServerName")
             .or_else(|| extract_json_string_field(args_preview, "server_name"))
         {
-            return Some(srv);
+            return Some(resolve_known_mcp_name(&srv, known_names));
         }
     }
     if let Some(rest) = tool_name.strip_prefix("mcp__") {
         if let Some((srv, _)) = rest.split_once("__") {
-            return Some(srv.to_string());
+            return Some(resolve_known_mcp_name(srv, known_names));
         }
     }
     for name in known_names {
@@ -937,6 +994,29 @@ fn extract_mcp_server(tool_name: &str, args_preview: &str, known_names: &[String
         }
     }
     None
+}
+
+fn resolve_known_mcp_name(raw_server: &str, known_names: &[String]) -> String {
+    let trimmed = raw_server.trim();
+    if let Some(exact) = known_names
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case(trimmed))
+    {
+        return exact.clone();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mut best: Option<&String> = None;
+    for name in known_names {
+        let nl = name.to_ascii_lowercase();
+        let matched = lower.ends_with(&format!("_{nl}"))
+            || lower.ends_with(&format!("-{nl}"))
+            || lower.ends_with(&format!("/{nl}"))
+            || lower.ends_with(&format!(":{nl}"));
+        if matched && best.is_none_or(|b| name.len() > b.len()) {
+            best = Some(name);
+        }
+    }
+    best.cloned().unwrap_or_else(|| trimmed.to_string())
 }
 
 fn compute_repeated_reads(
@@ -1060,13 +1140,34 @@ fn build_config_footprint(
         .map(|m| m.tool_count)
         .sum();
 
-    let skills = list_skills(cfg);
+    let raw_skills = list_skills(cfg);
+    let mut dedup_skills: HashMap<String, crate::agyconfig::SkillInfo> = HashMap::new();
+    for s in raw_skills {
+        let key = s.name.to_ascii_lowercase();
+        match dedup_skills.get(&key) {
+            Some(existing) if existing.editable && !s.editable => {}
+            Some(existing) if existing.editable == s.editable => {}
+            _ => {
+                dedup_skills.insert(key, s);
+            }
+        }
+    }
+    let skills: Vec<crate::agyconfig::SkillInfo> = dedup_skills.into_values().collect();
     let skills_count = skills.len();
     let skills_desc_tokens_total: usize = skills.iter().map(|s| s.desc_tokens).sum();
+    let editable_skills_count = skills.iter().filter(|s| s.editable).count();
+    let editable_skills_desc_tokens: usize = skills
+        .iter()
+        .filter(|s| s.editable)
+        .map(|s| s.desc_tokens)
+        .sum();
     let mut top_skills: Vec<SkillFootprintRow> = skills
         .into_iter()
+        .filter(|s| s.editable)
         .map(|s| SkillFootprintRow {
             name: s.name,
+            source: s.source,
+            editable: s.editable,
             bytes: s.bytes,
             desc_tokens: s.desc_tokens,
         })
@@ -1075,7 +1176,8 @@ fn build_config_footprint(
     top_skills.truncate(TOP_SKILLS);
 
     let plugins_count = list_plugins(cfg).len();
-    let context_mode_max_read_bytes = read_context_mode_max_read_bytes();
+    let (context_mode_max_read_bytes, context_mode_source_max_bytes, context_mode_updated_ts) =
+        read_context_mode_limits();
 
     let compact = analyze_compact(conn, cfg).ok().map(|c| {
         let balanced = c
@@ -1100,13 +1202,26 @@ fn build_config_footprint(
                 .find(|s| s.tokens == cur)
                 .map(|s| s.id.clone())
         });
+        let strategies = c
+            .strategies
+            .iter()
+            .map(|s| CompactStrategyDigest {
+                id: s.id.clone(),
+                tokens: s.tokens,
+                est_quota_delta_pct: s.est_quota_delta_pct,
+                est_compactions_30d: s.est_compactions_30d,
+                est_affected_sessions_pct: s.est_affected_sessions_pct,
+            })
+            .collect();
         CompactDigestSummary {
             current_tokens,
             recommended_balanced: balanced,
             active_strategy,
             auto_tune_enabled: c.auto_tune.enabled,
+            last_applied_ts: c.auto_tune.last_applied_ts,
             quota_knee_tokens: c.quota_knee_tokens,
             window_warning_count: usize::from(c.window_warning.is_some()),
+            strategies,
         }
     });
 
@@ -1118,9 +1233,13 @@ fn build_config_footprint(
         idle_mcp_tool_count,
         skills_count,
         skills_desc_tokens_total,
+        editable_skills_count,
+        editable_skills_desc_tokens,
         top_skills,
         plugins_count,
         context_mode_max_read_bytes,
+        context_mode_source_max_bytes,
+        context_mode_updated_ts,
         compact,
     }
 }
@@ -1162,16 +1281,29 @@ fn extract_markdown_outline(content: &str) -> Vec<RulesOutlineSection> {
     out
 }
 
-fn read_context_mode_max_read_bytes() -> Option<u64> {
-    let path = crate::paths::resolve_home_dir()?
-        .join(".context-mode")
-        .join("context-mode.json");
-    let raw = fs::read_to_string(path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    val.get("maxReadBytes").and_then(Value::as_u64)
+fn read_context_mode_limits() -> (Option<u64>, Option<u64>, Option<i64>) {
+    let Some(home) = crate::paths::resolve_home_dir() else {
+        return (None, None, None);
+    };
+    let path = home.join(".context-mode").join("context-mode.json");
+    let updated_ts = fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return (None, None, updated_ts);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return (None, None, updated_ts);
+    };
+    let max_read = val.get("maxReadBytes").and_then(Value::as_u64);
+    let source_max = val.get("sourceMaxBytes").and_then(Value::as_u64);
+    (max_read, source_max, updated_ts)
 }
 
 fn build_deterministic_findings(
+    now_ts: i64,
     overview: &OverviewMetrics,
     variants: &[VariantEfficiencyRow],
     cache_waste: &CacheWasteSummary,
@@ -1221,14 +1353,19 @@ fn build_deterministic_findings(
                     )
                 })
                 .unwrap_or_default();
+            let sub_note = if xh.subagent_requests > 0 {
+                format!("，含子代理 {} 次、近 7 天 {} 次", xh.subagent_requests, xh.recent_7d_requests)
+            } else {
+                format!("，近 7 天 {} 次", xh.recent_7d_requests)
+            };
             out.push(DeterministicFinding {
                 id: "xhigh_effort_dominance".to_string(),
                 severity: "high".to_string(),
                 category: "model".to_string(),
                 title: "XHigh 推理档位占比偏高，隐藏思考放大配额消耗".to_string(),
                 detail: format!(
-                    "{} xhigh 占总消耗 {:.1}%{}；日常扫描/子代理建议降至 medium。",
-                    xh.model_family, xh.share_pct, ratio_note
+                    "{} xhigh 占总消耗 {:.1}%{}{}；日常扫描/子代理建议降至 medium。",
+                    xh.model_family, xh.share_pct, ratio_note, sub_note
                 ),
                 metric: format!("{:.1}% 总消耗 · {} 次请求", xh.share_pct, xh.requests),
                 action_hint: Some("lower_subagent_effort".to_string()),
@@ -1266,6 +1403,10 @@ fn build_deterministic_findings(
     }
 
     if overview.high_water_tokens_pct >= HIGH_WATER_WARN_PCT {
+        let should_hint_compact = config.compact.as_ref().is_none_or(|c| {
+            c.current_tokens
+                .is_none_or(|cur| cur > c.recommended_balanced)
+        });
         out.push(DeterministicFinding {
             id: "high_water_tail".to_string(),
             severity: "medium".to_string(),
@@ -1276,36 +1417,70 @@ fn build_deterministic_findings(
                 overview.high_water_requests, overview.high_water_tokens_pct
             ),
             metric: format!("{:.1}% tokens · {} 次请求", overview.high_water_tokens_pct, overview.high_water_requests),
-            action_hint: Some("tune_compact".to_string()),
+            action_hint: if should_hint_compact {
+                Some("tune_compact".to_string())
+            } else {
+                None
+            },
         });
     }
 
     if let Some(top_read) = repeated_reads.first() {
+        let effective_limit = match (
+            config.context_mode_max_read_bytes,
+            config.context_mode_source_max_bytes,
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let low_limit = effective_limit.is_some_and(|b| b > 0 && b <= SMALL_CONTEXT_MODE_BYTES);
         let small_slice = top_read
             .avg_line_span
             .is_some_and(|s| s <= SMALL_SLICE_LINE_THRESHOLD)
-            && config
-                .context_mode_max_read_bytes
-                .is_some_and(|b| b <= SMALL_CONTEXT_MODE_BYTES);
+            && low_limit;
         if top_read.read_count >= REPEATED_READ_WARN_COUNT || small_slice {
-            let slice_note = config
-                .context_mode_max_read_bytes
-                .map(|b| format!("；当前 context-mode maxReadBytes = {} B", b))
+            let slice_note = match (
+                config.context_mode_max_read_bytes,
+                config.context_mode_source_max_bytes,
+            ) {
+                (Some(m), Some(s)) if s != m => {
+                    format!("；当前 context-mode maxReadBytes = {m} B / sourceMaxBytes = {s} B")
+                }
+                (Some(m), _) => format!("；当前 context-mode maxReadBytes = {m} B"),
+                (None, Some(s)) => format!("；当前 context-mode sourceMaxBytes = {s} B"),
+                (None, None) => String::new(),
+            };
+            let span_note = top_read
+                .avg_line_span
+                .map(|s| format!("，均次跨度 {s} 行"))
                 .unwrap_or_default();
+            let recent_cfg_note = config
+                .context_mode_updated_ts
+                .filter(|&ts| now_ts.saturating_sub(ts) < RECENT_CONFIG_CHANGE_SECS)
+                .map(|_| "（配置 24h 内刚更新，历史读盘可能受旧阈值影响）")
+                .unwrap_or("");
             out.push(DeterministicFinding {
                 id: "repeated_file_reads".to_string(),
                 severity: "medium".to_string(),
                 category: "tools".to_string(),
                 title: "存在高频重复读盘或小块切片读盘".to_string(),
                 detail: format!(
-                    "{} 被重复读取 {} 次（跨 {} 个会话）{}。",
+                    "{} 被重复读取 {} 次（跨 {} 个会话{}）{}{}。",
                     top_read.path,
                     top_read.read_count,
                     top_read.distinct_conversations,
-                    slice_note
+                    span_note,
+                    slice_note,
+                    recent_cfg_note
                 ),
                 metric: format!("最高单文件 {} 次读取", top_read.read_count),
-                action_hint: Some("raise_read_limit".to_string()),
+                action_hint: if low_limit {
+                    Some("raise_read_limit".to_string())
+                } else {
+                    None
+                },
             });
         }
     }
@@ -1365,16 +1540,26 @@ fn extract_json_string_field(raw: &str, key: &str) -> Option<String> {
         } else if ch == '\\' {
             escaped = true;
         } else if ch == '"' {
-            return Some(out);
+            return Some(unwrap_inner_json_string(out));
         } else {
             out.push(ch);
         }
     }
     if !out.is_empty() {
-        Some(out)
+        Some(unwrap_inner_json_string(out))
     } else {
         None
     }
+}
+
+fn unwrap_inner_json_string(s: String) -> String {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        if let Ok(inner) = serde_json::from_str::<String>(&s) {
+            return inner;
+        }
+        return s[1..s.len() - 1].to_string();
+    }
+    s
 }
 
 fn extract_json_u64_field(raw: &str, key: &str) -> Option<u64> {
@@ -1383,7 +1568,8 @@ fn extract_json_u64_field(raw: &str, key: &str) -> Option<u64> {
     let rest = &raw[idx + needle.len()..];
     let colon = rest.find(':')?;
     let after_colon = rest[colon + 1..].trim_start();
-    let digits: String = after_colon
+    let num_start = after_colon.strip_prefix('"').unwrap_or(after_colon);
+    let digits: String = num_start
         .chars()
         .take_while(|c| c.is_ascii_digit())
         .collect();
@@ -1608,5 +1794,277 @@ mod tests {
         assert!(tree.budget.serialized_bytes <= SESSION_DIGEST_MAX_BYTES);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_double_quoted_args_plugin_mcp_and_model_variant_fallback() {
+        let preview = r#"{"Arguments":"{\"queries\":[\"x\"]}","ServerName":"\"context-mode_ctx\"","ToolName":"\"ctx_search\""}"#;
+        assert_eq!(
+            extract_json_string_field(preview, "ServerName").as_deref(),
+            Some("context-mode_ctx")
+        );
+        let known = vec!["ctx".to_string(), "rea".to_string()];
+        assert_eq!(
+            extract_mcp_server("call_mcp_tool", preview, &known).as_deref(),
+            Some("ctx")
+        );
+        assert_eq!(
+            extract_mcp_server("mcp__context-mode_ctx__ctx_search", "{}", &known).as_deref(),
+            Some("ctx")
+        );
+
+        let read_preview =
+            r#"{"EndLine":"1030","Path":"\"/home/alice/dev/app.rs\"","StartLine":"875"}"#;
+        assert_eq!(
+            extract_json_string_field(read_preview, "Path").as_deref(),
+            Some("/home/alice/dev/app.rs")
+        );
+        assert_eq!(extract_json_u64_field(read_preview, "StartLine"), Some(875));
+        assert_eq!(extract_json_u64_field(read_preview, "EndLine"), Some(1030));
+
+        assert_eq!(
+            resolve_model_variant("gemini-4-neon-xhigh", "gemini-4-neon", ""),
+            "xhigh"
+        );
+        assert_eq!(
+            resolve_model_variant("gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen", ""),
+            "high"
+        );
+        assert_eq!(
+            resolve_model_variant("claude-sonnet-5-5-medium", "claude-sonnet-5-5", ""),
+            "medium"
+        );
+        assert_eq!(
+            resolve_model_variant("gemini-4-neon-medium", "gemini-4-neon", "low"),
+            "low"
+        );
+    }
+
+    #[test]
+    fn empty_model_variant_column_falls_back_to_model_suffix_for_efficiency_and_cache_waste() {
+        let (dir, cfg) = temp_cfg("variant-fallback");
+        let conn = open_stats_db(&dir.join("stats.db")).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let t0 = now - 600;
+
+        conn.execute(
+            "INSERT INTO sessions (conversation_id, title, project_name, agent_name, parent_conversation_id, root_conversation_id, nesting_depth)
+             VALUES ('c1', 'Variant test', 'demo', '', '', 'c1', 0)",
+            [],
+        )
+        .unwrap();
+
+        for i in 0..6 {
+            conn.execute(
+                "INSERT INTO requests (conversation_id, step_index, created_ts, model, model_family, model_variant, input_tokens, cache_read_tokens, output_tokens, total_tokens, has_tokens)
+                 VALUES ('c1', ?1, ?2, 'gemini-4-neon-xhigh', 'gemini-4-neon', '', 20000, 100000, 8000, 128000, 1)",
+                params![i + 1, t0 + i * 10],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO requests (conversation_id, step_index, created_ts, model, model_family, model_variant, input_tokens, cache_read_tokens, output_tokens, total_tokens, has_tokens)
+             VALUES ('c1', 7, ?1, 'gemini-4-neon-medium', 'gemini-4-neon', '', 110000, 5000, 2000, 117000, 1)",
+            params![t0 + 70],
+        )
+        .unwrap();
+
+        let digest = build_advisor_digest(
+            &conn,
+            &cfg,
+            &AdvisorDigestRequest {
+                conversation_id: None,
+                days: Some(14),
+            },
+        )
+        .unwrap();
+
+        assert!(digest
+            .variant_efficiency
+            .iter()
+            .any(|v| v.model_family == "gemini-4-neon" && v.model_variant == "xhigh" && v.requests == 6));
+        assert!(digest
+            .variant_efficiency
+            .iter()
+            .any(|v| v.model_family == "gemini-4-neon" && v.model_variant == "medium" && v.requests == 1));
+        assert_eq!(digest.cache_waste.model_switch_misses, 1);
+        assert!(digest.findings.iter().any(|f| f.id == "xhigh_effort_dominance"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tracks_subagent_recent_7d_cache_priority_short_gap_and_editable_skills() {
+        let (dir, mut cfg) = temp_cfg("deep-audit");
+        cfg.user_skills_dir = dir.join("user_skills");
+        cfg.config_skills_dir = dir.join("config_skills");
+        cfg.builtin_skills_dir = dir.join("builtin_skills");
+        fs::create_dir_all(cfg.user_skills_dir.join("my-skill")).unwrap();
+        fs::create_dir_all(cfg.config_skills_dir.join("my-skill")).unwrap();
+        fs::create_dir_all(cfg.builtin_skills_dir.join("sys-skill")).unwrap();
+        fs::write(
+            cfg.user_skills_dir.join("my-skill").join("SKILL.md"),
+            "---\nname: my-skill\ndescription: Editable user skill description.\n---\nBody\n",
+        )
+        .unwrap();
+        fs::write(
+            cfg.config_skills_dir.join("my-skill").join("SKILL.md"),
+            "---\nname: my-skill\ndescription: Duplicate readonly skill copy.\n---\nBody\n",
+        )
+        .unwrap();
+        fs::write(
+            cfg.builtin_skills_dir.join("sys-skill").join("SKILL.md"),
+            "---\nname: sys-skill\ndescription: Builtin readonly skill with a very long description that should never be listed in top_skills for user edits.\n---\nBody\n",
+        )
+        .unwrap();
+
+        let conn = open_stats_db(&dir.join("stats.db")).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let old_ts = now - 10 * SECONDS_PER_DAY;
+        let recent_ts = now - 1_200;
+
+        conn.execute(
+            "INSERT INTO sessions (conversation_id, title, project_name, agent_name, parent_conversation_id, root_conversation_id, nesting_depth)
+             VALUES ('root-a', 'Main', 'demo', '', '', 'root-a', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (conversation_id, title, project_name, agent_name, parent_conversation_id, root_conversation_id, nesting_depth)
+             VALUES ('sub-a', 'Child', 'demo', 'research', 'root-a', 'root-a', 1)",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO requests (conversation_id, step_index, created_ts, model, model_family, model_variant, input_tokens, cache_read_tokens, output_tokens, total_tokens, has_tokens)
+             VALUES ('root-a', 1, ?1, 'gemini-4-neon-xhigh', 'gemini-4-neon', '', 20000, 100000, 3000, 123000, 1)",
+            params![old_ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO requests (conversation_id, step_index, created_ts, model, model_family, model_variant, input_tokens, cache_read_tokens, output_tokens, total_tokens, has_tokens)
+             VALUES ('root-a', 2, ?1, 'gemini-4-neon-medium', 'gemini-4-neon', '', 110000, 0, 2000, 112000, 1)",
+            params![old_ts + 600],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO requests (conversation_id, step_index, created_ts, model, model_family, model_variant, input_tokens, cache_read_tokens, output_tokens, total_tokens, has_tokens)
+             VALUES ('root-a', 3, ?1, 'gemini-4-neon-medium', 'gemini-4-neon', '', 115000, 0, 2000, 117000, 1)",
+            params![old_ts + 640],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO requests (conversation_id, step_index, created_ts, model, model_family, model_variant, input_tokens, cache_read_tokens, output_tokens, total_tokens, has_tokens)
+             VALUES ('root-a', 4, ?1, 'gemini-4-neon-xhigh', 'gemini-4-neon', '', 118000, 0, 2000, 120000, 1)",
+            params![old_ts + 670],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO requests (conversation_id, step_index, created_ts, model, model_family, model_variant, input_tokens, cache_read_tokens, output_tokens, total_tokens, has_tokens)
+             VALUES ('sub-a', 1, ?1, 'gemini-4-neon-xhigh', 'gemini-4-neon', '', 20000, 80000, 4000, 104000, 1)",
+            params![recent_ts],
+        )
+        .unwrap();
+
+        let digest = build_advisor_digest(
+            &conn,
+            &cfg,
+            &AdvisorDigestRequest {
+                conversation_id: None,
+                days: Some(30),
+            },
+        )
+        .unwrap();
+
+        let xh = digest
+            .variant_efficiency
+            .iter()
+            .find(|v| v.model_variant == "xhigh")
+            .unwrap();
+        assert_eq!(xh.requests, 3);
+        assert_eq!(xh.subagent_requests, 1);
+        assert_eq!(xh.recent_7d_requests, 1);
+
+        assert_eq!(digest.cache_waste.idle_gap_misses, 1);
+        assert_eq!(digest.cache_waste.model_switch_misses, 1);
+        assert_eq!(digest.cache_waste.short_gap_misses, 1);
+        assert_eq!(digest.cache_waste.short_gap_wasted_tokens, 115_000);
+        assert_eq!(digest.cache_waste.total_cold_misses, 2);
+
+        assert_eq!(digest.config.skills_count, 2);
+        assert_eq!(digest.config.editable_skills_count, 1);
+        assert_eq!(digest.config.top_skills.len(), 1);
+        assert_eq!(digest.config.top_skills[0].name, "my-skill");
+        assert!(digest.config.top_skills[0].editable);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn high_water_tail_suppresses_tune_compact_hint_when_at_or_below_balanced() {
+        let overview = OverviewMetrics {
+            high_water_requests: 50,
+            high_water_tokens_pct: 60.0,
+            ..OverviewMetrics::default()
+        };
+        let cfg_at_balanced = ConfigFootprint {
+            compact: Some(CompactDigestSummary {
+                current_tokens: Some(225_000),
+                recommended_balanced: 225_000,
+                active_strategy: Some("balanced".to_string()),
+                auto_tune_enabled: true,
+                last_applied_ts: None,
+                quota_knee_tokens: Some(250_000),
+                window_warning_count: 0,
+                strategies: Vec::new(),
+            }),
+            ..ConfigFootprint::default()
+        };
+        let findings = build_deterministic_findings(
+            1_700_000_000,
+            &overview,
+            &[],
+            &CacheWasteSummary::default(),
+            &[],
+            &[],
+            &cfg_at_balanced,
+        );
+        let hw = findings.iter().find(|f| f.id == "high_water_tail").unwrap();
+        assert_eq!(hw.action_hint, None);
+
+        let cfg_above = ConfigFootprint {
+            compact: Some(CompactDigestSummary {
+                current_tokens: Some(300_000),
+                recommended_balanced: 225_000,
+                active_strategy: None,
+                auto_tune_enabled: false,
+                last_applied_ts: None,
+                quota_knee_tokens: Some(250_000),
+                window_warning_count: 0,
+                strategies: Vec::new(),
+            }),
+            ..ConfigFootprint::default()
+        };
+        let findings_above = build_deterministic_findings(
+            1_700_000_000,
+            &overview,
+            &[],
+            &CacheWasteSummary::default(),
+            &[],
+            &[],
+            &cfg_above,
+        );
+        let hw_above = findings_above
+            .iter()
+            .find(|f| f.id == "high_water_tail")
+            .unwrap();
+        assert_eq!(hw_above.action_hint.as_deref(), Some("tune_compact"));
     }
 }

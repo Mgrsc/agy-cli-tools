@@ -291,8 +291,17 @@ pub fn build_analysis_prompt(digest: &AdvisorDigest) -> Result<String> {
 1. 禁止调用任何工具、禁止读取文件、禁止执行命令；所有需要的数据已在下方 JSON 中给出。
 2. 仅输出一个合法的 JSON 对象，不要包含任何 Markdown 代码块包裹或多余前后缀文字。
 3. 所有分析必须引用摘要包中的真实数字、MCP 名称、文件路径或模型档位，不得编造数据。
-4. 对 action_type 的取值限定为：
-   - "disable_mcp"：action_target 填写要禁用的闲置 MCP 名称（必须来自 mcp_utilization）
+4. 审计口径约束（必须严格遵守）：
+   - 区分缓存命中读取（cache_read_tokens）、非缓存输入（input_tokens）与输出/思考（output_tokens）：高缓存命中率下的总 token 不等同于等比例配额消耗；GEMINI.md / Skills 首轮前缀主要影响新建会话首轮建缓存与冷启重算，而非每轮全额计费。
+   - 模型档位与时间趋势：必须结合 variant_efficiency 中的 recent_7d_requests 与 subagent_requests 区分“近 7 天仍在高频发生的现行问题（尤其是子代理继承 xhigh）”与“近 7 天已归零或极低的历史存量模型”；不得把已停用的历史模型当作当前核心优化杠杆。
+   - 缓存冷启归因：区分用户可控冷启（overnight_resume、idle_gap、热缓存期 model_switch）与短间隔同模型缓存雪崩（short_gap_misses / short_gap_wasted_tokens，可能源于服务端缓存驱逐、前缀变动或上下文压缩），不要把 short_gap_misses 误归咎于切模型或停顿。
+   - 对 apply_compact 建议：必须严格引用 config.compact.strategies 中的实测 tokens、est_quota_delta_pct、est_compactions_30d 与 quota_knee_tokens；若当前阈值已在 quota_knee_tokens 之下且更低档位预计节省很小（如 <5%）但压缩次数明显上升，或 last_applied_ts 显示近期刚调参（历史窗口混有旧阈值存量），不得盲目推荐切换或夸大收益。
+   - 对 disable_mcp 建议：仅允许针对 mcp_utilization 中 idle_enabled == true 且 call_count == 0 的 MCP；严禁建议禁用有调用记录（call_count > 0）或已禁用的 MCP。
+   - 对重复读盘归因：需同时参考 context_mode_max_read_bytes、context_mode_source_max_bytes、context_mode_updated_ts 与 avg_line_span；若 context_mode_updated_ts 距 generated_at 不足 72 小时，必须指出历史窗口数据可能混有旧截断阈值的影响，建议先观察新阈值效果而非武断排除阈值原因；若配置长期已 >= 65536 B，再归因于检索与读盘习惯。
+   - 对 Skill 优化建议：仅允许针对 config.top_skills 中 editable == true 的用户可编辑 Skill，并基于 editable_skills_count 与 editable_skills_desc_tokens 估算收益；严禁建议修改内置 builtin 或插件只读 Skill，也不得将包含只读基线的 skills_desc_tokens_total 全部算作可裁剪空间。
+   - estimated_savings_pct 必须基于可落地项的真实配额或非缓存输入占比保守估算，不得把不同口径的百分比简单相加。
+5. 对 action_type 的取值限定为：
+   - "disable_mcp"：action_target 填写要禁用的闲置 MCP 名称（必须来自 mcp_utilization 且 idle_enabled == true）
    - "apply_compact"：action_target 填写 "quota_saver"、"balanced" 或 "continuity"
    - "copy_prompt"：针对 GEMINI.md / SKILL.md / context-mode 等文件修改，给出可直接复制执行的 copy_prompt
    - "manual"：工作流习惯类建议（如拆会话、切换默认 effort）

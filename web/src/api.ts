@@ -821,6 +821,8 @@ export interface AdvisorVariantRow {
   model_family: string;
   model_variant: string;
   requests: number;
+  subagent_requests?: number;
+  recent_7d_requests?: number;
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
@@ -869,6 +871,8 @@ export interface AdvisorCacheWaste {
   idle_gap_misses: number;
   overnight_resume_misses: number;
   model_switch_misses: number;
+  short_gap_misses?: number;
+  short_gap_wasted_tokens?: number;
   wasted_input_tokens: number;
   share_of_input_pct: number;
   top_samples: {
@@ -938,16 +942,34 @@ export interface AdvisorDigest {
     idle_mcp_tool_count: number;
     skills_count: number;
     skills_desc_tokens_total: number;
-    top_skills: { name: string; bytes: number; desc_tokens: number }[];
+    editable_skills_count?: number;
+    editable_skills_desc_tokens?: number;
+    top_skills: {
+      name: string;
+      source?: string;
+      editable?: boolean;
+      bytes: number;
+      desc_tokens: number;
+    }[];
     plugins_count: number;
     context_mode_max_read_bytes: number | null;
+    context_mode_source_max_bytes?: number | null;
+    context_mode_updated_ts?: number | null;
     compact: {
       current_tokens: number | null;
       recommended_balanced: number;
       active_strategy?: string | null;
       auto_tune_enabled: boolean;
+      last_applied_ts?: number | null;
       quota_knee_tokens: number | null;
       window_warning_count: number;
+      strategies?: {
+        id: string;
+        tokens: number;
+        est_quota_delta_pct?: number | null;
+        est_compactions_30d?: number | null;
+        est_affected_sessions_pct?: number | null;
+      }[];
     } | null;
   };
   findings: AdvisorFinding[];

@@ -14,7 +14,7 @@ pub const DEFAULT_GLOBAL_DAYS: i64 = 14;
 pub const MIN_GLOBAL_DAYS: i64 = 1;
 pub const MAX_GLOBAL_DAYS: i64 = 90;
 
-pub const GLOBAL_DIGEST_MAX_BYTES: usize = 10_240;
+pub const GLOBAL_DIGEST_MAX_BYTES: usize = 12_288;
 pub const SESSION_DIGEST_MAX_BYTES: usize = 12_288;
 
 const CHARS_PER_TOKEN_EST: usize = 4;
@@ -62,6 +62,10 @@ pub struct VariantEfficiencyRow {
     pub model_family: String,
     pub model_variant: String,
     pub requests: u64,
+    #[serde(default)]
+    pub subagent_requests: u64,
+    #[serde(default)]
+    pub recent_7d_requests: u64,
     pub input_tokens: u64,
     pub cache_read_tokens: u64,
     pub output_tokens: u64,
@@ -123,6 +127,10 @@ pub struct CacheWasteSummary {
     pub idle_gap_misses: u64,
     pub overnight_resume_misses: u64,
     pub model_switch_misses: u64,
+    #[serde(default)]
+    pub short_gap_misses: u64,
+    #[serde(default)]
+    pub short_gap_wasted_tokens: u64,
     pub wasted_input_tokens: u64,
     pub share_of_input_pct: f64,
     pub top_samples: Vec<CacheMissSample>,
@@ -172,8 +180,24 @@ pub struct RulesFootprint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillFootprintRow {
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    #[serde(default)]
+    pub editable: bool,
     pub bytes: usize,
     pub desc_tokens: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactStrategyDigest {
+    pub id: String,
+    pub tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub est_quota_delta_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub est_compactions_30d: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub est_affected_sessions_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,8 +207,12 @@ pub struct CompactDigestSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_strategy: Option<String>,
     pub auto_tune_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_applied_ts: Option<i64>,
     pub quota_knee_tokens: Option<u64>,
     pub window_warning_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strategies: Vec<CompactStrategyDigest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -196,9 +224,17 @@ pub struct ConfigFootprint {
     pub idle_mcp_tool_count: usize,
     pub skills_count: usize,
     pub skills_desc_tokens_total: usize,
+    #[serde(default)]
+    pub editable_skills_count: usize,
+    #[serde(default)]
+    pub editable_skills_desc_tokens: usize,
     pub top_skills: Vec<SkillFootprintRow>,
     pub plugins_count: usize,
     pub context_mode_max_read_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_mode_source_max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_mode_updated_ts: Option<i64>,
     pub compact: Option<CompactDigestSummary>,
 }
 
