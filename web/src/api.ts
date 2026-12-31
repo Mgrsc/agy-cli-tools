@@ -286,6 +286,7 @@ export interface VaultQuotaSummary {
 export interface VaultOverviewResponse {
   active_email: string | null;
   last_session_email: string | null;
+  oauth_configured: boolean;
   accounts: VaultAccount[];
   summary: VaultQuotaSummary;
 }

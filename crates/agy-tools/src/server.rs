@@ -1,6 +1,6 @@
 use crate::accounts::{
-    delete_account, import_current_agy_account, list_public_accounts, load_vault,
-    read_current_agy_identity, read_last_agy_session_email, switch_account,
+    cleanup_stale_refresh_dirs, delete_account, import_current_agy_account, list_public_accounts,
+    load_vault, read_current_agy_identity, read_last_agy_session_email, switch_account,
     update_account_settings, upsert_oauth_account, AccountPublicView,
 };
 use crate::advisor::{
@@ -13,7 +13,9 @@ use crate::compact_tune::run_scheduled_auto_tune;
 use crate::db::open_stats_db;
 use crate::indexer::{sync_all, SyncReport};
 use crate::live_quota::{refresh_all_accounts, refresh_single_account};
-use crate::oauth::{build_http_client, complete_oauth_code, PendingOAuthListener};
+use crate::oauth::{
+    build_http_client, complete_oauth_code, has_oauth_login_credentials, PendingOAuthListener,
+};
 use crate::paths::AppPaths;
 use crate::pricing::{ModelPrice, PricingEngine};
 use crate::query::{
@@ -207,6 +209,7 @@ struct VaultQuotaSummary {
 struct VaultOverviewResponse {
     active_email: Option<String>,
     last_session_email: Option<String>,
+    oauth_configured: bool,
     accounts: Vec<AccountPublicView>,
     summary: VaultQuotaSummary,
 }
@@ -270,6 +273,7 @@ impl Drop for ServerStateGuard {
 }
 
 pub async fn run_server(paths: AppPaths, host: String, port: u16) -> Result<()> {
+    cleanup_stale_refresh_dirs();
     let server_state_path = paths.server_state.clone();
     {
         let mut conn = open_stats_db(&paths.stats_db)?;
@@ -753,6 +757,7 @@ async fn api_vault_list(
     Ok(Json(VaultOverviewResponse {
         active_email,
         last_session_email: read_last_agy_session_email(&state.paths),
+        oauth_configured: has_oauth_login_credentials(),
         accounts,
         summary,
     }))
@@ -777,6 +782,14 @@ async fn api_vault_oauth_start(
     State(state): State<Arc<AppState>>,
     Json(body): Json<StartOAuthPayload>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if !has_oauth_login_credentials() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "OAuth client secret is not configured; run `agy login` in terminal and import the account, or configure ~/.gemini/antigravity-cli/agy-tools-oauth.json"
+            })),
+        ));
+    }
     let now = chrono::Utc::now().timestamp();
     {
         let mut map = state.pending_oauth.lock().unwrap();

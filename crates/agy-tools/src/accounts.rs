@@ -1,4 +1,6 @@
-use crate::oauth::{refresh_access_token, OAuthLoginResult, TOKEN_REFRESH_SKEW_SECS};
+use crate::oauth::{
+    has_refresh_credentials, refresh_access_token, OAuthLoginResult, TOKEN_REFRESH_SKEW_SECS,
+};
 use crate::paths::AppPaths;
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -8,8 +10,21 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VAULT_VERSION: u32 = 1;
+const ISOLATED_REFRESH_DIR_PREFIX: &str = "agy-tools-refresh-";
+const ISOLATED_REFRESH_TIMEOUT_SECS: u64 = 25;
+const ISOLATED_REFRESH_STALE_SECS: u64 = 120;
+const ISOLATED_REFRESH_PLACEHOLDER_TOKEN: &str = "agy-tools-expired-placeholder";
+const ISOLATED_REFRESH_EXPIRED_RFC3339: &str = "2020-01-01T00:00:00.000000Z";
+const MAX_AGY_STDERR_BYTES: usize = 512;
+
+static AGY_REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static ISOLATED_REFRESH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountToken {
@@ -503,6 +518,287 @@ pub fn resolve_account_index(vault: &AccountsVault, query: &str) -> Result<usize
     }
 }
 
+fn agy_token_session_path(token_path: &Path) -> PathBuf {
+    let mut os = token_path.as_os_str().to_os_string();
+    os.push("-session");
+    PathBuf::from(os)
+}
+
+struct IsolatedRefreshDir {
+    path: PathBuf,
+}
+
+impl IsolatedRefreshDir {
+    fn create_in(base: &Path) -> Result<Self> {
+        let seq = ISOLATED_REFRESH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = base.join(format!(
+            "{ISOLATED_REFRESH_DIR_PREFIX}{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        crate::fs_atomic::ensure_private_dir(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for IsolatedRefreshDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+pub fn cleanup_stale_refresh_dirs() {
+    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let cutoff = Duration::from_secs(ISOLATED_REFRESH_STALE_SECS);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(ISOLATED_REFRESH_DIR_PREFIX) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .map(|age| age >= cutoff)
+            .unwrap_or(false);
+        if is_stale {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+struct RefreshedTokenUpdate {
+    access_token: String,
+    expiry_ts: i64,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+    token_type: Option<String>,
+}
+
+fn apply_token_update(acc: &mut StoredAccount, upd: &RefreshedTokenUpdate) {
+    acc.token.access_token = upd.access_token.clone();
+    acc.token.expiry_ts = upd.expiry_ts;
+    if let Some(ref rt_val) = upd.refresh_token {
+        acc.token.refresh_token = rt_val.clone();
+    }
+    if let Some(ref id_val) = upd.id_token {
+        acc.token.id_token = Some(id_val.clone());
+    }
+    if let Some(ref tt_val) = upd.token_type {
+        acc.token.token_type = tt_val.clone();
+    }
+}
+
+fn persist_token_update(
+    paths: &AppPaths,
+    account_id: &str,
+    account_idx: usize,
+    vault: &mut AccountsVault,
+    upd: &RefreshedTokenUpdate,
+) -> Result<()> {
+    if let Some(acc) = vault.accounts.get_mut(account_idx) {
+        if acc.id == account_id {
+            apply_token_update(acc, upd);
+        }
+    }
+    update_vault(paths, |latest| {
+        if let Some(acc) = latest.accounts.iter_mut().find(|a| a.id == account_id) {
+            apply_token_update(acc, upd);
+        }
+        Ok(())
+    })
+}
+
+fn try_sync_token_from_disk(
+    paths: &AppPaths,
+    account_idx: usize,
+    vault: &mut AccountsVault,
+) -> Option<String> {
+    let (disk_file, _) = read_agy_token_file(paths).ok()?;
+    let disk_email = disk_file.id_token_email.as_deref()?.trim();
+    let acc = vault.accounts.get(account_idx)?;
+    if !disk_email.eq_ignore_ascii_case(&acc.email) {
+        return None;
+    }
+    let disk_access = disk_file.token.access_token.trim();
+    if disk_access.is_empty() {
+        return None;
+    }
+    let disk_expiry = parse_expiry_ts(&disk_file.token.expiry);
+    if disk_expiry <= acc.token.expiry_ts {
+        return None;
+    }
+
+    let account_id = acc.id.clone();
+    let upd = RefreshedTokenUpdate {
+        access_token: disk_access.to_string(),
+        expiry_ts: disk_expiry,
+        refresh_token: Some(disk_file.token.refresh_token)
+            .filter(|s| !s.trim().is_empty()),
+        id_token: disk_file.id_token.filter(|s| !s.trim().is_empty()),
+        token_type: Some(disk_file.token.token_type)
+            .filter(|s| !s.trim().is_empty()),
+    };
+    let _ = persist_token_update(paths, &account_id, account_idx, vault, &upd);
+
+    let now = Utc::now().timestamp();
+    if disk_expiry > now + TOKEN_REFRESH_SKEW_SECS {
+        Some(upd.access_token)
+    } else {
+        None
+    }
+}
+
+fn build_isolated_agy_refresh_command(agy_bin: &Path, isolated_home: &Path) -> Command {
+    let mut cmd = Command::new(agy_bin);
+    cmd.arg("models")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .env("HOME", isolated_home)
+        .env("USERPROFILE", isolated_home)
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("AGY_CLI_DIR");
+
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("ANTIGRAVITY_") {
+            cmd.env_remove(key);
+        }
+    }
+
+    // Linux agy reads file-backed OAuth tokens only when SSH_CONNECTION is set.
+    #[cfg(target_os = "linux")]
+    {
+        cmd.env("SSH_CONNECTION", "1");
+    }
+
+    cmd
+}
+
+fn refresh_token_via_isolated_agy_blocking(
+    agy_bin: &Path,
+    account: &StoredAccount,
+) -> Result<RefreshedTokenUpdate> {
+    if account.token.refresh_token.trim().is_empty() {
+        return Err(anyhow!(
+            "account '{}' has an empty refresh_token; re-login via `agy login` and re-import",
+            account.email
+        ));
+    }
+
+    let tmp_dir = IsolatedRefreshDir::create_in(&std::env::temp_dir())?;
+    let isolated_cli_dir = tmp_dir.path().join(".gemini").join("antigravity-cli");
+    crate::fs_atomic::ensure_private_dir(&isolated_cli_dir)?;
+
+    let token_path = isolated_cli_dir.join("antigravity-oauth-token-unified");
+    let session_path = agy_token_session_path(&token_path);
+
+    let seed_file = AgyTokenFile {
+        token: AgyTokenInner {
+            access_token: ISOLATED_REFRESH_PLACEHOLDER_TOKEN.to_string(),
+            token_type: if account.token.token_type.trim().is_empty() {
+                "Bearer".to_string()
+            } else {
+                account.token.token_type.clone()
+            },
+            refresh_token: account.token.refresh_token.clone(),
+            expiry: ISOLATED_REFRESH_EXPIRED_RFC3339.to_string(),
+        },
+        auth_method: "consumer".to_string(),
+        unified: true,
+        id_token_email: Some(account.email.clone()),
+        id_token: account.token.id_token.clone(),
+    };
+    let payload =
+        serde_json::to_vec_pretty(&seed_file).context("failed to serialize isolated token seed")?;
+    write_atomic_secure(&token_path, &payload)?;
+    write_atomic_secure(&session_path, b"")?;
+
+    let mut child = build_isolated_agy_refresh_command(agy_bin, tmp_dir.path())
+        .spawn()
+        .with_context(|| format!("failed to spawn {}", agy_bin.display()))?;
+
+    let deadline = Instant::now() + Duration::from_secs(ISOLATED_REFRESH_TIMEOUT_SECS);
+    let status = loop {
+        match child.try_wait().context("failed to wait on isolated agy")? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(anyhow!(
+                    "isolated agy token refresh timed out after {ISOLATED_REFRESH_TIMEOUT_SECS}s"
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+
+    let mut stderr_tail = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let mut buf = vec![0u8; MAX_AGY_STDERR_BYTES];
+        if let Ok(n) = stderr.read(&mut buf) {
+            stderr_tail = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+        }
+    }
+
+    let raw = fs::read_to_string(&token_path)
+        .with_context(|| "isolated agy did not leave a readable token file".to_string())?;
+    let refreshed: AgyTokenFile = serde_json::from_str(&raw)
+        .context("failed to parse token file written by isolated agy")?;
+
+    let access_token = refreshed.token.access_token.trim().to_string();
+    let new_expiry = parse_expiry_ts(&refreshed.token.expiry);
+    let now = Utc::now().timestamp();
+
+    if access_token.is_empty()
+        || access_token == ISOLATED_REFRESH_PLACEHOLDER_TOKEN
+        || new_expiry <= now + 60
+    {
+        let detail = if !stderr_tail.is_empty() {
+            stderr_tail
+        } else {
+            format!("exit status: {status}")
+        };
+        return Err(anyhow!(
+            "isolated agy did not refresh token ({detail}); re-login via `agy login` or configure agy-tools-oauth.json"
+        ));
+    }
+
+    Ok(RefreshedTokenUpdate {
+        access_token,
+        expiry_ts: new_expiry,
+        refresh_token: Some(refreshed.token.refresh_token).filter(|s| !s.trim().is_empty()),
+        id_token: refreshed.id_token.filter(|s| !s.trim().is_empty()),
+        token_type: Some(refreshed.token.token_type).filter(|s| !s.trim().is_empty()),
+    })
+}
+
+async fn refresh_token_via_isolated_agy(account: StoredAccount) -> Result<RefreshedTokenUpdate> {
+    let agy_bin = crate::advisor::detect_agy_binary().ok_or_else(|| {
+        anyhow!(
+            "OAuth client secret is not configured and `agy` CLI was not found in PATH; install `agy` or configure ~/.gemini/antigravity-cli/agy-tools-oauth.json"
+        )
+    })?;
+    tokio::task::spawn_blocking(move || refresh_token_via_isolated_agy_blocking(&agy_bin, &account))
+        .await
+        .map_err(|e| anyhow!("isolated agy refresh task failed: {e}"))?
+}
+
 pub async fn ensure_fresh_token(
     client: &Client,
     paths: &AppPaths,
@@ -520,51 +816,56 @@ pub async fn ensure_fresh_token(
         return Ok(vault.accounts[account_idx].token.access_token.clone());
     }
 
+    if let Some(synced) = try_sync_token_from_disk(paths, account_idx, vault) {
+        return Ok(synced);
+    }
+
     let account_id = vault.accounts[account_idx].id.clone();
-    let rt = vault.accounts[account_idx].token.refresh_token.clone();
-    let refreshed = refresh_access_token(client, &rt).await?;
-    let new_expiry = Utc::now().timestamp().saturating_add(refreshed.expires_in.clamp(60, 86_400 * 30));
 
-    let access_token = refreshed.access_token.clone();
-    let new_rt = refreshed.refresh_token.filter(|s| !s.trim().is_empty());
-    let new_id = refreshed.id_token.filter(|s| !s.trim().is_empty());
-    let new_token_type = if !refreshed.token_type.trim().is_empty() {
-        Some(refreshed.token_type)
-    } else {
-        None
-    };
+    if has_refresh_credentials() {
+        let rt = vault.accounts[account_idx].token.refresh_token.clone();
+        let refreshed = refresh_access_token(client, &rt).await?;
+        let new_expiry = Utc::now()
+            .timestamp()
+            .saturating_add(refreshed.expires_in.clamp(60, 86_400 * 30));
+        let upd = RefreshedTokenUpdate {
+            access_token: refreshed.access_token,
+            expiry_ts: new_expiry,
+            refresh_token: refreshed.refresh_token.filter(|s| !s.trim().is_empty()),
+            id_token: refreshed.id_token.filter(|s| !s.trim().is_empty()),
+            token_type: Some(refreshed.token_type).filter(|s| !s.trim().is_empty()),
+        };
+        let access_token = upd.access_token.clone();
+        persist_token_update(paths, &account_id, account_idx, vault, &upd)?;
+        return Ok(access_token);
+    }
 
-    {
-        let acc = &mut vault.accounts[account_idx];
-        acc.token.access_token = access_token.clone();
-        acc.token.expiry_ts = new_expiry;
-        if let Some(ref rt_val) = new_rt {
-            acc.token.refresh_token = rt_val.clone();
-        }
-        if let Some(ref id_val) = new_id {
-            acc.token.id_token = Some(id_val.clone());
-        }
-        if let Some(ref tt_val) = new_token_type {
-            acc.token.token_type = tt_val.clone();
+    // Serialize isolated agy runs to cap peak memory and coalesce concurrent refreshes.
+    let _guard = AGY_REFRESH_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
+    if let Ok(latest) = load_vault(paths) {
+        if let Some(latest_acc) = latest.accounts.iter().find(|a| a.id == account_id) {
+            let now_after_lock = Utc::now().timestamp();
+            if !latest_acc.token.access_token.trim().is_empty()
+                && latest_acc.token.expiry_ts > now_after_lock + TOKEN_REFRESH_SKEW_SECS
+            {
+                vault.accounts[account_idx].token = latest_acc.token.clone();
+                return Ok(latest_acc.token.access_token.clone());
+            }
         }
     }
 
-    update_vault(paths, |latest| {
-        if let Some(acc) = latest.accounts.iter_mut().find(|a| a.id == account_id) {
-            acc.token.access_token = access_token.clone();
-            acc.token.expiry_ts = new_expiry;
-            if let Some(ref rt_val) = new_rt {
-                acc.token.refresh_token = rt_val.clone();
-            }
-            if let Some(ref id_val) = new_id {
-                acc.token.id_token = Some(id_val.clone());
-            }
-            if let Some(ref tt_val) = new_token_type {
-                acc.token.token_type = tt_val.clone();
-            }
-        }
-        Ok(())
-    })?;
+    if let Some(synced) = try_sync_token_from_disk(paths, account_idx, vault) {
+        return Ok(synced);
+    }
+
+    let account_snapshot = vault.accounts[account_idx].clone();
+    let upd = refresh_token_via_isolated_agy(account_snapshot).await?;
+    let access_token = upd.access_token.clone();
+    persist_token_update(paths, &account_id, account_idx, vault, &upd)?;
     Ok(access_token)
 }
 
@@ -589,6 +890,7 @@ pub fn write_agy_token_files(paths: &AppPaths, account: &StoredAccount) -> Resul
     let payload =
         serde_json::to_vec_pretty(&token_file).context("failed to serialize agy token file")?;
     write_atomic_secure(&paths.agy_token_unified, &payload)?;
+    write_atomic_secure(&agy_token_session_path(&paths.agy_token_unified), b"")?;
 
     if paths.agy_token_legacy.exists() {
         let _ = write_atomic_secure(&paths.agy_token_legacy, &payload);
@@ -605,7 +907,18 @@ pub async fn switch_account(
     let mut vault = load_vault(paths)?;
     let idx = resolve_account_index(&vault, query)?;
     let account_id = vault.accounts[idx].id.clone();
-    ensure_fresh_token(client, paths, idx, &mut vault).await?;
+
+    let _ = try_sync_token_from_disk(paths, idx, &mut vault);
+
+    if has_refresh_credentials() {
+        ensure_fresh_token(client, paths, idx, &mut vault).await?;
+    } else if vault.accounts[idx].token.refresh_token.trim().is_empty() {
+        return Err(anyhow!(
+            "account '{}' has an empty refresh_token; re-login via `agy login` and re-import",
+            vault.accounts[idx].email
+        ));
+    }
+
     let now = Utc::now().timestamp();
     let (target, latest_vault) = update_vault(paths, |latest| {
         let Some(pos) = latest.accounts.iter().position(|a| a.id == account_id) else {
@@ -823,6 +1136,7 @@ mod tests {
 
         let acc = sample_vault().accounts.remove(0);
         write_agy_token_files(&paths, &acc).unwrap();
+        assert!(agy_token_session_path(&paths.agy_token_unified).exists());
 
         let imported = import_current_agy_account(&paths, Some("main".to_string())).unwrap();
         assert_eq!(imported.email, "alice@example.com");
@@ -831,6 +1145,118 @@ mod tests {
 
         let ident = read_current_agy_identity(&paths).unwrap();
         assert_eq!(ident.email, "alice@example.com");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_paths(dir: &Path) -> AppPaths {
+        AppPaths {
+            cli_dir: dir.to_path_buf(),
+            brain_dir: dir.join("brain"),
+            conversations_dir: dir.join("conversations"),
+            summaries_db: dir.join("conversation_summaries.db"),
+            stats_db: dir.join("agy-stats.db"),
+            telemetry_log: dir.join("telemetry.jsonl"),
+            pricing_custom: dir.join("pricing.json"),
+            pricing_cache: dir.join("pricing-cache.json"),
+            accounts_vault: dir.join("accounts.json"),
+            active_cache: dir.join("active.json"),
+            agy_token_unified: dir.join("antigravity-oauth-token-unified"),
+            agy_token_legacy: dir.join("antigravity-oauth-token"),
+            statusline_config: dir.join("agy-statusline.json"),
+            agy_settings: dir.join("settings.json"),
+            last_statusline: dir.join("last_statusline.json"),
+            service_env: dir.join("agy-tools.env"),
+            server_state: dir.join("agy-tools-server.json"),
+        }
+    }
+
+    #[test]
+    fn try_sync_token_from_disk_updates_only_when_newer_and_matching_email() {
+        let dir = std::env::temp_dir().join(format!("agy-tools-sync-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = test_paths(&dir);
+
+        let now = Utc::now().timestamp();
+        let mut vault = sample_vault();
+        vault.accounts[0].token.access_token = "old-access".to_string();
+        vault.accounts[0].token.expiry_ts = now - 100;
+        save_vault(&paths, &vault).unwrap();
+
+        let mut newer_acc = vault.accounts[0].clone();
+        newer_acc.token.access_token = "fresh-disk-access".to_string();
+        newer_acc.token.expiry_ts = now + 3600;
+        write_agy_token_files(&paths, &newer_acc).unwrap();
+
+        let synced = try_sync_token_from_disk(&paths, 0, &mut vault);
+        assert_eq!(synced.as_deref(), Some("fresh-disk-access"));
+        assert_eq!(vault.accounts[0].token.access_token, "fresh-disk-access");
+        assert_eq!(vault.accounts[0].token.expiry_ts, now + 3600);
+
+        let persisted = load_vault(&paths).unwrap();
+        assert_eq!(persisted.accounts[0].token.access_token, "fresh-disk-access");
+
+        // Stale disk token must not overwrite newer vault token.
+        let mut stale_acc = vault.accounts[0].clone();
+        stale_acc.token.access_token = "stale-disk-access".to_string();
+        stale_acc.token.expiry_ts = now + 100;
+        write_agy_token_files(&paths, &stale_acc).unwrap();
+        assert!(try_sync_token_from_disk(&paths, 0, &mut vault).is_none());
+        assert_eq!(vault.accounts[0].token.access_token, "fresh-disk-access");
+
+        // Different account email on disk must be ignored.
+        assert!(try_sync_token_from_disk(&paths, 1, &mut vault).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn isolated_refresh_dir_cleans_up_on_drop() {
+        let base = std::env::temp_dir().join(format!("agy-tools-iso-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let created_path = {
+            let guard = IsolatedRefreshDir::create_in(&base).unwrap();
+            let p = guard.path().to_path_buf();
+            assert!(p.is_dir());
+            p
+        };
+        assert!(!created_path.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn switch_account_succeeds_without_oauth_secret_and_rejects_empty_refresh_token() {
+        if has_refresh_credentials() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("agy-tools-switch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = test_paths(&dir);
+
+        let mut vault = sample_vault();
+        vault.accounts[0].token.expiry_ts = 1;
+        vault.accounts[1].token.expiry_ts = 1;
+        vault.accounts[1].token.refresh_token = String::new();
+        save_vault(&paths, &vault).unwrap();
+
+        let client = Client::new();
+        let switched = switch_account(&client, &paths, "alice@example.com")
+            .await
+            .expect("switch should succeed with expired access_token when refresh_token exists");
+        assert_eq!(switched.email, "alice@example.com");
+        assert!(paths.agy_token_unified.exists());
+        assert!(agy_token_session_path(&paths.agy_token_unified).exists());
+
+        let err = switch_account(&client, &paths, "bob@example.com")
+            .await
+            .expect_err("switch must fail when refresh_token is empty");
+        assert!(err.to_string().contains("empty refresh_token"));
 
         let _ = fs::remove_dir_all(&dir);
     }

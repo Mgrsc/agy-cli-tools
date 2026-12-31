@@ -103,6 +103,14 @@ fn resolve_refresh_clients() -> Result<Vec<(String, String)>> {
     Ok(clients)
 }
 
+pub fn has_oauth_login_credentials() -> bool {
+    resolve_unified_credentials().is_ok()
+}
+
+pub fn has_refresh_credentials() -> bool {
+    resolve_refresh_clients().is_ok()
+}
+
 pub const TOKEN_REFRESH_SKEW_SECS: i64 = 600;
 
 #[derive(Clone, Deserialize, Serialize)]

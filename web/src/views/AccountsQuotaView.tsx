@@ -391,7 +391,9 @@ export function AccountsQuotaView({
     setModal("oauth");
     setOauthCallbackInput("");
     setOauthUrl(null);
-    void startOAuthSession();
+    if (vault?.oauth_configured) {
+      void startOAuthSession();
+    }
   };
 
   const handleCopyOAuthUrl = async () => {
@@ -1166,6 +1168,7 @@ export function AccountsQuotaView({
 
       {modal === "oauth" && (
         <OAuthAccountModal
+          oauthConfigured={vault?.oauth_configured ?? false}
           oauthUrl={oauthUrl}
           oauthCallbackInput={oauthCallbackInput}
           startingOauth={startingOauth}
@@ -1175,6 +1178,7 @@ export function AccountsQuotaView({
           onCopyUrl={handleCopyOAuthUrl}
           onRestart={startOAuthSession}
           onSubmit={handleSubmitOAuthCallback}
+          onSwitchToImport={() => setModal("import")}
           onClose={() => setModal(null)}
         />
       )}

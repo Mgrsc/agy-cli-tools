@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,6 @@ pub const MAX_CACHED_REPORTS: usize = 12;
 const REPORT_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const PRINT_TIMEOUT_ARG: &str = "180s";
 const HARD_TIMEOUT_SECS: u64 = 185;
-const MINIMAL_SETTINGS_JSON: &str = r#"{"mcpServers":{}}"#;
 const ALLOWED_EFFORTS: &[&str] = &["low", "medium", "high"];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -350,26 +349,28 @@ pub async fn run_agy_one_shot(
     .context("advisor worker thread panicked")?
 }
 
-fn run_agy_blocking(
+fn has_file_backed_agy_token() -> bool {
+    let paths = crate::paths::AppPaths::resolve();
+    paths.agy_token_unified.is_file() || paths.agy_token_legacy.is_file()
+}
+
+fn build_agy_command(
     agy_bin: &Path,
     prompt: &str,
     effort: &str,
     model: Option<&str>,
-    cancel_rx: watch::Receiver<bool>,
-) -> Result<(AdvisorAiResult, u64)> {
-    let start = Instant::now();
+    force_file_token_env: bool,
+    has_ssh_connection: bool,
+) -> Command {
     let mut cmd = Command::new(agy_bin);
-    cmd.arg("-p")
-        .arg("--output-format")
+    cmd.arg("--output-format")
         .arg("json")
         .arg("--mode")
         .arg("plan")
         .arg("--sandbox")
         .arg("--disable-slash-commands")
         .arg("--print-timeout")
-        .arg(PRINT_TIMEOUT_ARG)
-        .arg("--settings")
-        .arg(MINIMAL_SETTINGS_JSON);
+        .arg(PRINT_TIMEOUT_ARG);
 
     if let Some(m) = model {
         cmd.arg("--model").arg(m);
@@ -380,9 +381,33 @@ fn run_agy_blocking(
         cmd.arg("--effort").arg(effort);
     }
 
-    cmd.stdin(Stdio::piped())
+    cmd.arg(format!("-p={prompt}"));
+    // Workaround: agy on Linux reads file-backed OAuth tokens only when SSH_CONNECTION is set.
+    if cfg!(target_os = "linux") && force_file_token_env && !has_ssh_connection {
+        cmd.env("SSH_CONNECTION", "1");
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    cmd
+}
+
+fn run_agy_blocking(
+    agy_bin: &Path,
+    prompt: &str,
+    effort: &str,
+    model: Option<&str>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<(AdvisorAiResult, u64)> {
+    let start = Instant::now();
+    let mut cmd = build_agy_command(
+        agy_bin,
+        prompt,
+        effort,
+        model,
+        has_file_backed_agy_token(),
+        env::var_os("SSH_CONNECTION").is_some(),
+    );
 
     let mut child = cmd
         .spawn()
@@ -404,12 +429,6 @@ fn run_agy_blocking(
         }
         buf
     });
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(prompt.as_bytes())
-            .context("failed writing prompt to agy stdin")?;
-    }
 
     let timeout = Duration::from_secs(HARD_TIMEOUT_SECS);
     let status = loop {
@@ -635,6 +654,49 @@ mod tests {
         assert!(after_evict.iter().all(|r| r.id != "rep-000"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_agy_command_attaches_prompt_and_omits_invalid_settings() {
+        let cmd = build_agy_command(
+            Path::new("agy"),
+            "-leading-dash prompt",
+            "medium",
+            None,
+            true,
+            false,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|a| a == "-p"));
+        assert!(!args.iter().any(|a| a == "--settings"));
+        assert_eq!(args.last().map(String::as_str), Some("-p=-leading-dash prompt"));
+        assert!(args.windows(2).any(|w| w == ["--output-format", "json"]));
+        assert!(args.windows(2).any(|w| w == ["--effort", "medium"]));
+        let has_ssh_override = cmd
+            .get_envs()
+            .any(|(k, v)| k == "SSH_CONNECTION" && v == Some(std::ffi::OsStr::new("1")));
+        assert_eq!(has_ssh_override, cfg!(target_os = "linux"));
+
+        let cmd_inline = build_agy_command(
+            Path::new("agy"),
+            "hello",
+            "low",
+            Some("Gemini Neon (Medium)"),
+            false,
+            false,
+        );
+        let inline_args: Vec<String> = cmd_inline
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(inline_args
+            .windows(2)
+            .any(|w| w == ["--model", "Gemini Neon (Medium)"]));
+        assert!(!inline_args.iter().any(|a| a == "--effort"));
+        assert!(!cmd_inline.get_envs().any(|(k, _)| k == "SSH_CONNECTION"));
     }
 
     #[test]
