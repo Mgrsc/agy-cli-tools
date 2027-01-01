@@ -569,7 +569,7 @@ export function TokenAdvisorPanel({
       : allRecommendations;
 
   return (
-    <div className="card p-5">
+    <div className="card @container p-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-2">
@@ -651,8 +651,8 @@ export function TokenAdvisorPanel({
               确认授权调用本机 `agy -p` 运行一次性只读分析
             </div>
           </div>
-          <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            <div className={inlineEffort ? "sm:col-span-2" : ""}>
+          <div className="mt-2.5 grid grid-cols-1 gap-2.5 @xl:grid-cols-2">
+            <div className={inlineEffort ? "@xl:col-span-2" : ""}>
               <div className="mb-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
                 分析模型（已过滤 XHigh/Max，留空则跟随 agy 默认）
               </div>
@@ -752,12 +752,12 @@ export function TokenAdvisorPanel({
       )}
 
       {digest && (
-        <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+        <div className="mt-4 grid grid-cols-2 gap-2.5 @md:grid-cols-3 @4xl:grid-cols-5">
           <div className="card-muted px-3 py-2.5">
             <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
               首轮固定前缀（中位 / P90）
             </div>
-            <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+            <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-zinc-900 whitespace-nowrap dark:text-zinc-100">
               {fmtTokens(digest.overview.first_turn_prefix_median)} /{" "}
               {fmtTokens(digest.overview.first_turn_prefix_p90)}
             </div>
@@ -767,7 +767,7 @@ export function TokenAdvisorPanel({
               缓存冷启浪费（占比）
             </div>
             <div
-              className={`mt-0.5 font-mono text-sm font-semibold tabular-nums ${
+              className={`mt-0.5 font-mono text-sm font-semibold tabular-nums whitespace-nowrap ${
                 digest.cache_waste.share_of_input_pct >= 15
                   ? "text-amber-600 dark:text-amber-400"
                   : "text-zinc-900 dark:text-zinc-100"
@@ -781,7 +781,7 @@ export function TokenAdvisorPanel({
             <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
               高水位（≥150K）拖尾
             </div>
-            <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+            <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-zinc-900 whitespace-nowrap dark:text-zinc-100">
               {digest.overview.high_water_tokens_pct.toFixed(1)}% ·{" "}
               {digest.overview.high_water_requests} 次
             </div>
@@ -791,7 +791,7 @@ export function TokenAdvisorPanel({
               闲置 MCP / 注入工具
             </div>
             <div
-              className={`mt-0.5 font-mono text-sm font-semibold tabular-nums ${
+              className={`mt-0.5 font-mono text-sm font-semibold tabular-nums whitespace-nowrap ${
                 digest.config.idle_mcp_tool_count >= 5
                   ? "text-rose-600 dark:text-rose-400"
                   : "text-emerald-600 dark:text-emerald-400"
@@ -800,14 +800,14 @@ export function TokenAdvisorPanel({
               {digest.config.idle_mcp_count} 个 · {digest.config.idle_mcp_tool_count} 工具
             </div>
           </div>
-          <div className="card-muted col-span-2 px-3 py-2.5 sm:col-span-1">
-            <div className="flex items-center justify-between gap-1 text-[11px] text-zinc-500 dark:text-zinc-400">
-              <span>当前自动压缩阈值</span>
+          <div className="card-muted col-span-2 px-3 py-2.5 @md:col-span-2 @4xl:col-span-1">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+              <span className="truncate">当前自动压缩阈值</span>
               {onOpenCompactConfig && (
                 <button
                   type="button"
                   onClick={onOpenCompactConfig}
-                  className="inline-flex items-center gap-0.5 font-medium text-blue-600 hover:underline dark:text-blue-400"
+                  className="inline-flex shrink-0 items-center gap-0.5 font-medium whitespace-nowrap text-blue-600 hover:underline dark:text-blue-400"
                 >
                   去配置
                   <ArrowUpRight className="h-3 w-3" />
@@ -816,15 +816,17 @@ export function TokenAdvisorPanel({
             </div>
             {digest.config.compact ? (
               <>
-                <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
-                  {digest.config.compact.current_tokens
-                    ? fmtTokens(digest.config.compact.current_tokens)
-                    : "未覆盖"}
-                  <span className="ml-1.5 text-[11px] font-normal text-zinc-500 dark:text-zinc-400">
+                <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 font-mono text-sm font-semibold tabular-nums text-zinc-900 dark:text-zinc-100">
+                  <span className="whitespace-nowrap">
+                    {digest.config.compact.current_tokens
+                      ? fmtTokens(digest.config.compact.current_tokens)
+                      : "未覆盖"}
+                  </span>
+                  <span className="text-[11px] font-normal whitespace-nowrap text-zinc-500 dark:text-zinc-400">
                     推荐 {fmtTokens(digest.config.compact.recommended_balanced)}
                   </span>
                 </div>
-                <div className="mt-0.5 text-[10px] text-zinc-500 dark:text-zinc-400">
+                <div className="mt-0.5 text-[10px] whitespace-nowrap text-zinc-500 dark:text-zinc-400">
                   自动调优：{digest.config.compact.auto_tune_enabled ? "已开启" : "未开启"}
                 </div>
               </>
@@ -920,8 +922,8 @@ export function TokenAdvisorPanel({
           </div>
 
           <div className="space-y-4 p-4">
-            <div className="flex flex-col gap-3 rounded-lg border border-zinc-200/80 bg-white/80 p-3.5 sm:flex-row sm:items-center dark:border-white/[0.08] dark:bg-white/[0.03]">
-              <div className="flex shrink-0 flex-row items-baseline justify-between gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3.5 py-2 sm:min-w-[136px] sm:flex-col sm:items-start sm:justify-center sm:gap-0.5">
+            <div className="flex flex-col gap-3 rounded-lg border border-zinc-200/80 bg-white/80 p-3.5 @xl:flex-row @xl:items-center dark:border-white/[0.08] dark:bg-white/[0.03]">
+              <div className="flex shrink-0 flex-row items-baseline justify-between gap-2 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3.5 py-2 @xl:min-w-[136px] @xl:flex-col @xl:items-start @xl:justify-center @xl:gap-0.5">
                 <span className="text-[11px] font-medium text-emerald-700/90 dark:text-emerald-300/90">
                   预计可省
                 </span>
@@ -961,7 +963,7 @@ export function TokenAdvisorPanel({
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+                    <div className="grid grid-cols-1 gap-2.5 @3xl:grid-cols-2">
                       {rootCauses.map((c, idx) => {
                         const evidenceItems = splitEvidenceSegments(c.evidence);
                         return (
@@ -1225,7 +1227,7 @@ export function TokenAdvisorPanel({
               <div className="text-xs font-semibold text-zinc-600 dark:text-zinc-300">
                 自动检测到的优化项 ({digest.findings.length})
               </div>
-              <div className="grid grid-cols-1 gap-2 lg:grid-cols-2">
+              <div className="grid grid-cols-1 gap-2 @3xl:grid-cols-2">
                 {digest.findings.map((f) => (
                   <div
                     key={f.id}
@@ -1320,7 +1322,7 @@ export function TokenAdvisorPanel({
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 @3xl:grid-cols-2">
             {idleMcps.length > 0 && (
               <div className="card-muted p-3">
                 <div className="mb-2 flex items-center justify-between text-xs">
@@ -1378,6 +1380,9 @@ export function TokenAdvisorPanel({
                       </span>
                       <span className="shrink-0 font-mono text-[11px] tabular-nums text-zinc-500">
                         {r.read_count} 次 · {r.distinct_conversations} 会话
+                        {(r.root_reads ?? 0) > 0 || (r.subagent_reads ?? 0) > 0
+                          ? `（主 ${r.root_reads ?? 0}/子 ${r.subagent_reads ?? 0}）`
+                          : ""}
                         {r.avg_line_span !== null ? ` · 均 ${r.avg_line_span} 行` : ""}
                       </span>
                     </div>
@@ -1392,7 +1397,7 @@ export function TokenAdvisorPanel({
               <div className="text-xs font-semibold text-zinc-600 dark:text-zinc-300">
                 高消耗会话树 Top {digest.session_trees.length}（已合并子代理）
               </div>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="grid grid-cols-1 gap-2 @lg:grid-cols-2 @3xl:grid-cols-3">
                 {digest.session_trees.map((t) => (
                   <button
                     key={t.root_conversation_id}

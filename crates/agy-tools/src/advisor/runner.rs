@@ -297,7 +297,8 @@ pub fn build_analysis_prompt(digest: &AdvisorDigest) -> Result<String> {
    - 缓存冷启归因：区分用户可控冷启（overnight_resume、idle_gap、热缓存期 model_switch）与短间隔同模型缓存雪崩（short_gap_misses / short_gap_wasted_tokens，可能源于服务端缓存驱逐、前缀变动或上下文压缩），不要把 short_gap_misses 误归咎于切模型或停顿。
    - 对 apply_compact 建议：必须严格引用 config.compact.strategies 中的实测 tokens、est_quota_delta_pct、est_compactions_30d 与 quota_knee_tokens；若当前阈值已在 quota_knee_tokens 之下且更低档位预计节省很小（如 <5%）但压缩次数明显上升，或 last_applied_ts 显示近期刚调参（历史窗口混有旧阈值存量），不得盲目推荐切换或夸大收益。
    - 对 disable_mcp 建议：仅允许针对 mcp_utilization 中 idle_enabled == true 且 call_count == 0 的 MCP；严禁建议禁用有调用记录（call_count > 0）或已禁用的 MCP。
-   - 对重复读盘归因：需同时参考 context_mode_max_read_bytes、context_mode_source_max_bytes、context_mode_updated_ts 与 avg_line_span；若 context_mode_updated_ts 距 generated_at 不足 72 小时，必须指出历史窗口数据可能混有旧截断阈值的影响，建议先观察新阈值效果而非武断排除阈值原因；若配置长期已 >= 65536 B，再归因于检索与读盘习惯。
+   - 对重复读盘归因：需同时参考 context_mode_max_read_bytes、context_mode_source_max_bytes、context_mode_updated_ts、scope.earliest_request_ts、avg_line_span 以及 root_reads / subagent_reads / distinct_subagents。先比对 scope.earliest_request_ts 与 context_mode_updated_ts：若 scope.earliest_request_ts >= context_mode_updated_ts（说明本次审计范围内的请求全部发生在新阈值生效之后），严禁宣称“历史窗口混有旧阈值存量”；仅当最早请求早于 context_mode_updated_ts 且更新距 generated_at 不足 72 小时时，才提示历史窗口可能混有旧阈值影响。同时必须区分“主会话汇总复核读盘（root_reads 占主导、distinct_subagents <= 1）”与“跨子代理重复读盘（distinct_subagents >= 2 且 subagent_reads 偏高）”，不得把主会话证据核验误归咎于子代理未分区。
+   - 对子代理串行重放归因：检查 top_subagents 中的 requests、avg_tools_per_turn 与 single_tool_turns；若高消耗子代理同时出现高轮次（如 requests >= 12）与低并行度（avg_tools_per_turn < 2.0 或 single_tool_turns 占多数），必须将其作为独立根因指出（单工具串行调用导致大上下文反复重放），并建议批量并行调用工具与先查本地源码/头文件再联网。
    - 对 Skill 优化建议：仅允许针对 config.top_skills 中 editable == true 的用户可编辑 Skill，并基于 editable_skills_count 与 editable_skills_desc_tokens 估算收益；严禁建议修改内置 builtin 或插件只读 Skill，也不得将包含只读基线的 skills_desc_tokens_total 全部算作可裁剪空间。
    - estimated_savings_pct 必须基于可落地项的真实配额或非缓存输入占比保守估算，不得把不同口径的百分比简单相加。
 5. 对 action_type 的取值限定为：
@@ -582,6 +583,7 @@ mod tests {
                 root_conversation_id: None,
                 title: None,
                 project_name: None,
+                earliest_request_ts: None,
             },
             result: AdvisorAiResult {
                 headline: format!("Headline {idx}"),

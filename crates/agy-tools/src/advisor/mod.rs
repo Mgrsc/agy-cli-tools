@@ -39,6 +39,8 @@ pub struct AdvisorScope {
     pub root_conversation_id: Option<String>,
     pub title: Option<String>,
     pub project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_request_ts: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -110,6 +112,10 @@ pub struct SubagentHotspot {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
+    #[serde(default)]
+    pub avg_tools_per_turn: f64,
+    #[serde(default)]
+    pub single_tool_turns: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +158,12 @@ pub struct RepeatedReadHotspot {
     pub read_count: u64,
     pub distinct_conversations: u64,
     pub avg_line_span: Option<u64>,
+    #[serde(default)]
+    pub root_reads: u64,
+    #[serde(default)]
+    pub subagent_reads: u64,
+    #[serde(default)]
+    pub distinct_subagents: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

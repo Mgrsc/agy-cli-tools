@@ -8,6 +8,9 @@ import {
   Copy,
   GitBranch,
   Layers,
+  Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
   Search,
   X,
 } from "lucide-react";
@@ -74,6 +77,8 @@ export function SessionsView({
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [expandedStep, setExpandedStep] = useState<number | null>(null);
   const [loadingList, setLoadingList] = useState(false);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [listCollapsed, setListCollapsed] = useState(false);
   const [copiedResume, setCopiedResume] = useState(false);
   const [loadError, setLoadError] = useState("");
 
@@ -115,9 +120,11 @@ export function SessionsView({
   useEffect(() => {
     if (!selectedId) {
       setDetail(null);
+      setLoadingDetail(false);
       return;
     }
     let cancelled = false;
+    setLoadingDetail(true);
     api
       .sessionDetail(selectedId)
       .then((res) => {
@@ -127,6 +134,9 @@ export function SessionsView({
       })
       .catch((e: unknown) => {
         if (!cancelled) setLoadError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDetail(false);
       });
     return () => {
       cancelled = true;
@@ -179,6 +189,11 @@ export function SessionsView({
     }
 
     return { peakContext, compactions, compactionByStep };
+  }, [detail]);
+
+  const sortedChildren = useMemo(() => {
+    if (!detail?.children.length) return [];
+    return [...detail.children].sort((a, b) => b.total_tokens - a.total_tokens);
   }, [detail]);
 
   const axisColor = dark ? "#9ca3af" : "#6b685f";
@@ -297,161 +312,201 @@ export function SessionsView({
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        <div className="card flex flex-col overflow-hidden lg:col-span-5">
-          <div className="space-y-2.5 border-b border-zinc-200 px-3.5 py-3 dark:border-white/[0.08]">
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜索会话标题、项目、模型或 ID…"
-                className="h-8 w-full rounded-md border border-zinc-200 bg-zinc-50/70 pl-8 pr-7 text-xs text-zinc-800 outline-none transition placeholder:text-zinc-400 focus:border-zinc-400 focus:bg-white dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-100 dark:focus:border-white/25 dark:focus:bg-[#1a1d24]"
-              />
-              {search && (
+      <div
+        className={
+          listCollapsed
+            ? "grid grid-cols-1 gap-5"
+            : "grid grid-cols-1 gap-5 lg:grid-cols-[310px_minmax(0,1fr)] xl:grid-cols-[340px_minmax(0,1fr)]"
+        }
+      >
+        {!listCollapsed && (
+          <div className="card flex flex-col overflow-hidden lg:sticky lg:top-[84px] lg:h-[calc(100vh-108px)] lg:self-start">
+            <div className="space-y-2.5 border-b border-zinc-200 px-3.5 py-3 dark:border-white/[0.08]">
+              <div className="flex items-center gap-1.5">
+                <div className="relative min-w-0 flex-1">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+                  <input
+                    type="text"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="搜索标题、项目、模型或 ID…"
+                    className="h-8 w-full rounded-md border border-zinc-200 bg-zinc-50/70 pl-8 pr-7 text-xs text-zinc-800 outline-none transition placeholder:text-zinc-400 focus:border-zinc-400 focus:bg-white dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-100 dark:focus:border-white/25 dark:focus:bg-[#1a1d24]"
+                  />
+                  {search && (
+                    <button
+                      type="button"
+                      onClick={() => setSearch("")}
+                      aria-label="清空搜索"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
                 <button
                   type="button"
-                  onClick={() => setSearch("")}
-                  aria-label="清空搜索"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                  onClick={() => setListCollapsed(true)}
+                  title="收起会话列表以全宽查看详情与报告"
+                  aria-label="收起会话列表"
+                  className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-md border border-zinc-200 text-zinc-500 transition hover:bg-zinc-50 hover:text-zinc-900 lg:inline-flex dark:border-white/10 dark:text-zinc-400 dark:hover:bg-white/[0.05] dark:hover:text-zinc-100"
                 >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-
-            <div className="flex items-center justify-between gap-2">
-              <div className="inline-flex rounded-md border border-zinc-200 bg-zinc-50 p-0.5 dark:border-white/10 dark:bg-white/[0.03]">
-                <button
-                  type="button"
-                  onClick={() => setIncludeSubagents(true)}
-                  title="仅展示你的主对话，后台子任务（调研/生图等）的消耗自动合并计入对应主对话"
-                  className={`h-7 rounded px-2 text-xs font-medium transition ${
-                    includeSubagents
-                      ? "bg-white text-zinc-900 shadow-2xs dark:bg-white/12 dark:text-white"
-                      : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400"
-                  }`}
-                >
-                  仅主会话
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIncludeSubagents(false)}
-                  title="将主对话与后台子任务平铺展示"
-                  className={`h-7 rounded px-2 text-xs font-medium transition ${
-                    !includeSubagents
-                      ? "bg-white text-zinc-900 shadow-2xs dark:bg-white/12 dark:text-white"
-                      : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400"
-                  }`}
-                >
-                  全部展开
+                  <PanelLeftClose className="h-3.5 w-3.5" />
                 </button>
               </div>
 
-              <div className="flex items-center gap-2">
-                {search.trim() !== "" && (
-                  <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
-                    {filteredSessions.length}/{sessions.length}
-                  </span>
-                )}
-                <select
-                  value={sort}
-                  onChange={(e) => setSort(e.target.value)}
-                  className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs font-medium text-zinc-700 outline-none dark:border-white/10 dark:bg-[#1e222b] dark:text-zinc-200"
-                >
-                  <option value="recent">最近活跃</option>
-                  <option value="cost">费用最高</option>
-                  <option value="tokens">Token 最多</option>
-                  <option value="requests">请求最多</option>
-                </select>
-              </div>
-            </div>
-          </div>
-
-          <div className="max-h-[720px] divide-y divide-zinc-100 overflow-y-auto dark:divide-white/[0.06]">
-            {loadingList && sessions.length === 0 ? (
-              <div className="py-14 text-center text-sm text-zinc-400">加载历史会话中...</div>
-            ) : filteredSessions.length === 0 ? (
-              <div className="px-4 py-14 text-center text-xs text-zinc-400">
-                {sessions.length === 0
-                  ? "当前筛选条件下暂无历史会话"
-                  : `没有匹配“${search.trim()}”的会话`}
-              </div>
-            ) : (
-              filteredSessions.map((s) => {
-                const active = s.conversation_id === selectedId;
-                const isSubagent = Boolean(s.parent_conversation_id);
-                return (
+              <div className="flex items-center justify-between gap-2">
+                <div className="inline-flex rounded-md border border-zinc-200 bg-zinc-50 p-0.5 dark:border-white/10 dark:bg-white/[0.03]">
                   <button
-                    key={s.conversation_id}
-                    onClick={() => setSelectedId(s.conversation_id)}
-                    className={`w-full px-3.5 py-3 text-left transition-colors ${
-                      active
-                        ? "bg-blue-50/80 dark:bg-blue-500/15"
-                        : "hover:bg-zinc-50 dark:hover:bg-white/[0.03]"
+                    type="button"
+                    onClick={() => setIncludeSubagents(true)}
+                    title="仅展示你的主对话，后台子任务（调研/生图等）的消耗自动合并计入对应主对话"
+                    className={`h-7 rounded px-2 text-xs font-medium transition ${
+                      includeSubagents
+                        ? "bg-white text-zinc-900 shadow-2xs dark:bg-white/12 dark:text-white"
+                        : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400"
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-2.5">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          {isSubagent && (
-                            <span className="shrink-0 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
-                              子任务 · {formatAgentRole(s.agent_name)}
+                    仅主会话
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIncludeSubagents(false)}
+                    title="将主对话与后台子任务平铺展示"
+                    className={`h-7 rounded px-2 text-xs font-medium transition ${
+                      !includeSubagents
+                        ? "bg-white text-zinc-900 shadow-2xs dark:bg-white/12 dark:text-white"
+                        : "text-zinc-500 hover:text-zinc-900 dark:text-zinc-400"
+                    }`}
+                  >
+                    全部展开
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {search.trim() !== "" && (
+                    <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
+                      {filteredSessions.length}/{sessions.length}
+                    </span>
+                  )}
+                  <select
+                    value={sort}
+                    onChange={(e) => setSort(e.target.value)}
+                    className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs font-medium text-zinc-700 outline-none dark:border-white/10 dark:bg-[#1e222b] dark:text-zinc-200"
+                  >
+                    <option value="recent">最近活跃</option>
+                    <option value="cost">费用最高</option>
+                    <option value="tokens">Token 最多</option>
+                    <option value="requests">请求最多</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div className="max-h-[60vh] min-h-0 flex-1 divide-y divide-zinc-100 overflow-y-auto lg:max-h-none dark:divide-white/[0.06]">
+              {loadingList && sessions.length === 0 ? (
+                <div className="py-14 text-center text-sm text-zinc-400">加载历史会话中...</div>
+              ) : filteredSessions.length === 0 ? (
+                <div className="px-4 py-14 text-center text-xs text-zinc-400">
+                  {sessions.length === 0
+                    ? "当前筛选条件下暂无历史会话"
+                    : `没有匹配“${search.trim()}”的会话`}
+                </div>
+              ) : (
+                filteredSessions.map((s) => {
+                  const active = s.conversation_id === selectedId;
+                  const isSubagent = Boolean(s.parent_conversation_id);
+                  return (
+                    <button
+                      key={s.conversation_id}
+                      onClick={() => setSelectedId(s.conversation_id)}
+                      className={`w-full py-2.5 pr-3.5 text-left transition-colors ${
+                        active
+                          ? "border-l-[3px] border-l-blue-600 bg-blue-50/80 pl-[11px] dark:border-l-blue-400 dark:bg-blue-500/15"
+                          : "pl-3.5 hover:bg-zinc-50 dark:hover:bg-white/[0.03]"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            {isSubagent && (
+                              <span className="shrink-0 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                                {formatAgentRole(s.agent_name)}
+                              </span>
+                            )}
+                            <span className="truncate text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
+                              {s.title || "未命名会话"}
                             </span>
-                          )}
-                          <span className="truncate text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
-                            {s.title || "未命名会话"}
-                          </span>
+                          </div>
+                          <div className="mt-1 flex items-center gap-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                            <span className="max-w-[96px] shrink-0 truncate">{s.project_name}</span>
+                            <span className="shrink-0">·</span>
+                            <span className="min-w-0 truncate font-mono">{s.primary_model}</span>
+                            {s.primary_model_variant && (
+                              <span className="shrink-0">
+                                <VariantBadge
+                                  variant={s.primary_model_variant}
+                                  modelVersion={s.primary_model_version}
+                                />
+                              </span>
+                            )}
+                          </div>
                         </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-                          <span className="truncate">{s.project_name}</span>
-                          <span>·</span>
-                          <span className="font-mono">{s.primary_model}</span>
-                          {s.primary_model_variant && (
-                            <VariantBadge
-                              variant={s.primary_model_variant}
-                              modelVersion={s.primary_model_version}
-                            />
-                          )}
+                        <div className="shrink-0 text-right font-mono tabular-nums">
+                          <div className="text-[13px] font-bold text-zinc-900 dark:text-zinc-100">
+                            {fmtUsd(s.estimated_cost_usd)}
+                          </div>
+                          <div className="text-[11px] text-zinc-500">{fmtTokens(s.total_tokens)}</div>
+                        </div>
+                      </div>
+                      <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[11px] text-zinc-400 tabular-nums">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className="truncate">
+                            {s.requests} 步 · 命中 {s.cache_hit_rate_pct.toFixed(0)}%
+                          </span>
                           {s.subagent_count > 0 && (
                             <span
                               title={`本次对话期间自动委派了 ${s.subagent_count} 个后台子任务`}
-                              className="inline-flex items-center gap-0.5 rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
+                              className="inline-flex shrink-0 items-center gap-0.5 rounded bg-blue-50 px-1.5 py-0.5 font-sans text-[10px] font-medium text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
                             >
-                              <GitBranch className="h-2.5 w-2.5" />含 {s.subagent_count} 个子任务
+                              <GitBranch className="h-2.5 w-2.5" />
+                              {s.subagent_count}
                             </span>
                           )}
                         </div>
+                        <span className="shrink-0">{fmtTime(s.last_ts)}</span>
                       </div>
-                      <div className="shrink-0 text-right font-mono tabular-nums">
-                        <div className="text-[13px] font-bold text-zinc-900 dark:text-zinc-100">
-                          {fmtUsd(s.estimated_cost_usd)}
-                        </div>
-                        <div className="text-[11px] text-zinc-500">{fmtTokens(s.total_tokens)}</div>
-                      </div>
-                    </div>
-                    <div className="mt-1.5 flex items-center justify-between font-mono text-[11px] text-zinc-400 tabular-nums">
-                      <span>
-                        {s.requests} 步 · 缓存命中 {s.cache_hit_rate_pct.toFixed(0)}%
-                      </span>
-                      <span>{fmtTime(s.last_ts)}</span>
-                    </div>
-                  </button>
-                );
-              })
-            )}
+                    </button>
+                  );
+                })
+              )}
+            </div>
           </div>
-        </div>
+        )}
 
-        <div className="space-y-5 lg:col-span-7">
+        <div className="min-w-0 space-y-5">
+          {listCollapsed && (
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setListCollapsed(false)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 shadow-2xs transition hover:bg-zinc-50 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-200 dark:hover:bg-white/[0.08]"
+              >
+                <PanelLeftOpen className="h-3.5 w-3.5" />
+                展开会话列表 ({filteredSessions.length})
+              </button>
+            </div>
+          )}
           {!detail ? (
             <div className="card flex h-72 items-center justify-center text-sm text-zinc-400">
               选择左侧任意会话，查看上下文变化曲线、自动压缩记录与逐请求明细
             </div>
           ) : (
             <>
-              <div className="card p-5">
+              <div
+                className={`card p-5 transition-opacity ${
+                  loadingDetail ? "opacity-70" : "opacity-100"
+                }`}
+              >
                 {isViewingSubagent && (
                   <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-800 dark:border-amber-400/25 dark:bg-amber-500/10 dark:text-amber-300">
                     <div className="flex items-center gap-2">
@@ -480,6 +535,12 @@ export function SessionsView({
                       <span className="font-mono opacity-70">
                         {detail.session.conversation_id.slice(0, 12)}
                       </span>
+                      {loadingDetail && (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-blue-600 dark:text-blue-400">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          加载中…
+                        </span>
+                      )}
                       <button
                         type="button"
                         title="复制到终端可直接恢复并继续这场对话"
@@ -599,19 +660,19 @@ export function SessionsView({
                 onOpenCompactConfig={onOpenCompactConfig}
               />
 
-              {detail.children.length > 0 && (
+              {sortedChildren.length > 0 && (
                 <div className="card p-4">
                   <div className="mb-2.5 flex flex-wrap items-baseline justify-between gap-2">
                     <div className="flex items-center gap-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                       <Layers className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-                      关联后台子任务 ({detail.children.length})
+                      关联后台子任务 ({sortedChildren.length})
                     </div>
                     <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                      主对话自动委派的调研、生图等子任务，点击可查看独立上下文
+                      按 Token 消耗降序排列，点击可查看独立上下文
                     </span>
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {detail.children.map((ch) => (
+                    {sortedChildren.map((ch) => (
                       <button
                         key={ch.conversation_id}
                         type="button"
@@ -623,12 +684,21 @@ export function SessionsView({
                             <span className="shrink-0 rounded bg-zinc-200/80 px-1.5 py-0.5 text-[10px] font-medium text-zinc-700 dark:bg-white/10 dark:text-zinc-200">
                               {formatAgentRole(ch.agent_name)}
                             </span>
+                            {ch.primary_model_variant && (
+                              <span className="shrink-0">
+                                <VariantBadge
+                                  variant={ch.primary_model_variant}
+                                  modelVersion={ch.primary_model_version}
+                                />
+                              </span>
+                            )}
                             <span className="truncate font-semibold text-zinc-900 dark:text-zinc-100">
                               {ch.title || "未命名子任务"}
                             </span>
                           </div>
-                          <div className="mt-1 font-mono text-[11px] text-zinc-500">
-                            {ch.requests} 步 · {fmtTokens(ch.total_tokens)}
+                          <div className="mt-1 font-mono text-[11px] text-zinc-500 tabular-nums">
+                            {ch.requests} 步 · {fmtTokens(ch.total_tokens)} · 命中{" "}
+                            {ch.cache_hit_rate_pct.toFixed(0)}%
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">

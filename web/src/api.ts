@@ -800,6 +800,7 @@ export interface AdvisorScope {
   root_conversation_id: string | null;
   title: string | null;
   project_name: string | null;
+  earliest_request_ts?: number | null;
 }
 
 export interface AdvisorOverviewMetrics {
@@ -864,6 +865,8 @@ export interface AdvisorSubagentHotspot {
   input_tokens: number;
   output_tokens: number;
   total_tokens: number;
+  avg_tools_per_turn?: number;
+  single_tool_turns?: number;
 }
 
 export interface AdvisorCacheWaste {
@@ -898,6 +901,9 @@ export interface AdvisorRepeatedRead {
   read_count: number;
   distinct_conversations: number;
   avg_line_span: number | null;
+  root_reads?: number;
+  subagent_reads?: number;
+  distinct_subagents?: number;
 }
 
 export interface AdvisorToolError {

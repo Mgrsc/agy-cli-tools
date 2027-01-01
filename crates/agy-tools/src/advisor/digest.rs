@@ -49,6 +49,8 @@ const REPEATED_READ_MIN_COUNT: u64 = 3;
 const REPEATED_READ_WARN_COUNT: u64 = 8;
 const SMALL_SLICE_LINE_THRESHOLD: u64 = 160;
 const SMALL_CONTEXT_MODE_BYTES: u64 = 16_384;
+const SERIAL_SUBAGENT_MIN_REQUESTS: u64 = 12;
+const SERIAL_SUBAGENT_MAX_AVG_TOOLS: f64 = 2.2;
 const RULES_LARGE_TOKEN_THRESHOLD: usize = 2_500;
 const COMPACT_DRIFT_TOKENS: u64 = 25_000;
 
@@ -79,6 +81,7 @@ struct RawRequest {
 #[derive(Clone)]
 struct RawToolCall {
     conversation_id: String,
+    step_index: i64,
     tool_name: String,
     args_preview: String,
     is_error: bool,
@@ -122,21 +125,23 @@ pub fn build_advisor_digest(
         AdvisorScopeKind::SessionTree => {
             let root_id = scope.root_conversation_id.as_deref().unwrap_or("");
             let blocks = compute_phase_blocks(conn, root_id, &sessions_map, &requests);
-            let subs = compute_top_subagents(root_id, &sessions_map, &requests);
+            let subs = compute_top_subagents(root_id, &sessions_map, &requests, &tool_calls);
             (Vec::new(), blocks, subs)
         }
     };
 
     let mcp_views = list_mcp(cfg).unwrap_or_default();
     let mcp_utilization = compute_mcp_utilization(&mcp_views, &tool_calls);
-    let repeated_reads = compute_repeated_reads(&tool_calls, home_ref);
+    let repeated_reads = compute_repeated_reads(&tool_calls, &sessions_map, home_ref);
     let tool_errors = compute_tool_errors(&tool_calls);
     let config = build_config_footprint(conn, cfg, &mcp_utilization);
 
     let findings = build_deterministic_findings(
         now_ts,
+        &scope,
         &overview,
         &variant_efficiency,
+        &top_subagents,
         &cache_waste,
         &mcp_utilization,
         &repeated_reads,
@@ -225,7 +230,7 @@ fn load_global_scope(
     let sessions_map = load_sessions_by_ids(conn, &mut conv_ids)?;
 
     let mut tool_stmt = conn.prepare(
-        "SELECT conversation_id, tool_name, args_preview, is_error
+        "SELECT conversation_id, step_index, tool_name, args_preview, is_error
          FROM request_tools
          WHERE created_ts >= ?1",
     )?;
@@ -233,19 +238,22 @@ fn load_global_scope(
         .query_map(params![cutoff_ts], |r| {
             Ok(RawToolCall {
                 conversation_id: r.get(0)?,
-                tool_name: r.get(1)?,
-                args_preview: r.get(2)?,
-                is_error: r.get::<_, i64>(3)? != 0,
+                step_index: r.get(1)?,
+                tool_name: r.get(2)?,
+                args_preview: r.get(3)?,
+                is_error: r.get::<_, i64>(4)? != 0,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
+    let earliest_request_ts = requests.iter().map(|r| r.created_ts).min();
     let scope = AdvisorScope {
         kind: AdvisorScopeKind::Global,
         days,
         root_conversation_id: None,
         title: None,
         project_name: None,
+        earliest_request_ts,
     };
     Ok((scope, sessions_map, requests, tool_calls))
 }
@@ -323,7 +331,7 @@ fn load_session_tree_scope(
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let tool_sql = format!(
-        "SELECT conversation_id, tool_name, args_preview, is_error
+        "SELECT conversation_id, step_index, tool_name, args_preview, is_error
          FROM request_tools
          WHERE conversation_id IN ({placeholders})"
     );
@@ -332,9 +340,10 @@ fn load_session_tree_scope(
         .query_map(rusqlite::params_from_iter(tree_ids.iter()), |r| {
             Ok(RawToolCall {
                 conversation_id: r.get(0)?,
-                tool_name: r.get(1)?,
-                args_preview: r.get(2)?,
-                is_error: r.get::<_, i64>(3)? != 0,
+                step_index: r.get(1)?,
+                tool_name: r.get(2)?,
+                args_preview: r.get(3)?,
+                is_error: r.get::<_, i64>(4)? != 0,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -346,6 +355,7 @@ fn load_session_tree_scope(
     let project_name = root_meta
         .map(|m| m.project_name.clone())
         .filter(|s| !s.is_empty());
+    let earliest_request_ts = requests.iter().map(|r| r.created_ts).min();
 
     let scope = AdvisorScope {
         kind: AdvisorScopeKind::SessionTree,
@@ -353,6 +363,7 @@ fn load_session_tree_scope(
         root_conversation_id: Some(root_id),
         title,
         project_name,
+        earliest_request_ts,
     };
     Ok((scope, sessions_map, requests, tool_calls))
 }
@@ -856,6 +867,7 @@ fn compute_top_subagents(
     root_id: &str,
     sessions: &HashMap<String, SessionMeta>,
     requests: &[RawRequest],
+    tool_calls: &[RawToolCall],
 ) -> Vec<SubagentHotspot> {
     let mut map: HashMap<String, (String, String, u64, u64, u64, u64)> = HashMap::new();
     for r in requests {
@@ -881,16 +893,44 @@ fn compute_top_subagents(
         e.5 += r.total_tokens;
     }
 
+    let mut per_step_tools: HashMap<(&str, i64), u64> = HashMap::new();
+    let mut total_tools_by_conv: HashMap<&str, u64> = HashMap::new();
+    for tc in tool_calls {
+        *per_step_tools
+            .entry((tc.conversation_id.as_str(), tc.step_index))
+            .or_insert(0) += 1;
+        *total_tools_by_conv
+            .entry(tc.conversation_id.as_str())
+            .or_insert(0) += 1;
+    }
+    let mut single_turns_by_conv: HashMap<&str, u64> = HashMap::new();
+    for ((cid, _), cnt) in per_step_tools {
+        if cnt == 1 {
+            *single_turns_by_conv.entry(cid).or_insert(0) += 1;
+        }
+    }
+
     let mut rows: Vec<SubagentHotspot> = map
         .into_iter()
-        .map(|(cid, (agent, mv, reqs, inp, out, tot))| SubagentHotspot {
-            conversation_id: cid.chars().take(8).collect(),
-            agent_name: agent,
-            model_variant: mv,
-            requests: reqs,
-            input_tokens: inp,
-            output_tokens: out,
-            total_tokens: tot,
+        .map(|(cid, (agent, mv, reqs, inp, out, tot))| {
+            let total_tools = total_tools_by_conv.get(cid.as_str()).copied().unwrap_or(0);
+            let single_tool_turns = single_turns_by_conv.get(cid.as_str()).copied().unwrap_or(0);
+            let avg_tools_per_turn = if reqs > 0 {
+                ((total_tools as f64 / reqs as f64) * 100.0).round() / 100.0
+            } else {
+                0.0
+            };
+            SubagentHotspot {
+                conversation_id: cid.chars().take(8).collect(),
+                agent_name: agent,
+                model_variant: mv,
+                requests: reqs,
+                input_tokens: inp,
+                output_tokens: out,
+                total_tokens: tot,
+                avg_tools_per_turn,
+                single_tool_turns,
+            }
         })
         .collect();
     rows.sort_by_key(|r| Reverse(r.total_tokens));
@@ -1021,11 +1061,15 @@ fn resolve_known_mcp_name(raw_server: &str, known_names: &[String]) -> String {
 
 fn compute_repeated_reads(
     tool_calls: &[RawToolCall],
+    sessions: &HashMap<String, SessionMeta>,
     home: Option<&str>,
 ) -> Vec<RepeatedReadHotspot> {
     struct Acc {
         count: u64,
         convs: HashSet<String>,
+        subagents: HashSet<String>,
+        root_reads: u64,
+        subagent_reads: u64,
         span_sum: u64,
         span_count: u64,
     }
@@ -1050,11 +1094,20 @@ fn compute_repeated_reads(
         let acc = by_path.entry(norm_path).or_insert_with(|| Acc {
             count: 0,
             convs: HashSet::new(),
+            subagents: HashSet::new(),
+            root_reads: 0,
+            subagent_reads: 0,
             span_sum: 0,
             span_count: 0,
         });
         acc.count += 1;
         acc.convs.insert(tc.conversation_id.clone());
+        if is_subagent(sessions.get(&tc.conversation_id)) {
+            acc.subagent_reads += 1;
+            acc.subagents.insert(tc.conversation_id.clone());
+        } else {
+            acc.root_reads += 1;
+        }
 
         let start = extract_json_u64_field(&tc.args_preview, "StartLine")
             .or_else(|| extract_json_u64_field(&tc.args_preview, "start_line"));
@@ -1076,6 +1129,9 @@ fn compute_repeated_reads(
             read_count: acc.count,
             distinct_conversations: acc.convs.len() as u64,
             avg_line_span: acc.span_sum.checked_div(acc.span_count),
+            root_reads: acc.root_reads,
+            subagent_reads: acc.subagent_reads,
+            distinct_subagents: acc.subagents.len() as u64,
         })
         .collect();
     rows.sort_by_key(|r| Reverse(r.read_count));
@@ -1302,10 +1358,13 @@ fn read_context_mode_limits() -> (Option<u64>, Option<u64>, Option<i64>) {
     (max_read, source_max, updated_ts)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_deterministic_findings(
     now_ts: i64,
+    scope: &AdvisorScope,
     overview: &OverviewMetrics,
     variants: &[VariantEfficiencyRow],
+    top_subagents: &[SubagentHotspot],
     cache_waste: &CacheWasteSummary,
     mcp_rows: &[McpUtilizationRow],
     repeated_reads: &[RepeatedReadHotspot],
@@ -1458,19 +1517,31 @@ fn build_deterministic_findings(
                 .unwrap_or_default();
             let recent_cfg_note = config
                 .context_mode_updated_ts
-                .filter(|&ts| now_ts.saturating_sub(ts) < RECENT_CONFIG_CHANGE_SECS)
+                .filter(|&ts| {
+                    now_ts.saturating_sub(ts) < RECENT_CONFIG_CHANGE_SECS
+                        && scope.earliest_request_ts.is_none_or(|first| first < ts)
+                })
                 .map(|_| "（配置 24h 内刚更新，历史读盘可能受旧阈值影响）")
                 .unwrap_or("");
+            let role_split_note = if top_read.root_reads > 0 || top_read.subagent_reads > 0 {
+                format!(
+                    "，主会话 {} 次 / {} 个子代理 {} 次",
+                    top_read.root_reads, top_read.distinct_subagents, top_read.subagent_reads
+                )
+            } else {
+                String::new()
+            };
             out.push(DeterministicFinding {
                 id: "repeated_file_reads".to_string(),
                 severity: "medium".to_string(),
                 category: "tools".to_string(),
                 title: "存在高频重复读盘或小块切片读盘".to_string(),
                 detail: format!(
-                    "{} 被重复读取 {} 次（跨 {} 个会话{}）{}{}。",
+                    "{} 被重复读取 {} 次（跨 {} 个会话{}{}）{}{}。",
                     top_read.path,
                     top_read.read_count,
                     top_read.distinct_conversations,
+                    role_split_note,
                     span_note,
                     slice_note,
                     recent_cfg_note
@@ -1483,6 +1554,39 @@ fn build_deterministic_findings(
                 },
             });
         }
+    }
+
+    let serial_subs: Vec<&SubagentHotspot> = top_subagents
+        .iter()
+        .filter(|s| {
+            s.requests >= SERIAL_SUBAGENT_MIN_REQUESTS
+                && s.single_tool_turns * 2 >= s.requests
+                && s.avg_tools_per_turn < SERIAL_SUBAGENT_MAX_AVG_TOOLS
+        })
+        .collect();
+    if let Some(worst) = serial_subs.first() {
+        out.push(DeterministicFinding {
+            id: "serial_subagent_chatter".to_string(),
+            severity: "high".to_string(),
+            category: "workflow".to_string(),
+            title: "子代理存在高频单工具串行调用，大上下文反复重放".to_string(),
+            detail: format!(
+                "检测到 {} 个热点子代理呈串行挤牙膏模式；最重子代理 {}（{}）共 {} 轮，其中 {} 轮仅调用 1 个工具（均次 {:.2} 工具/轮），建议批量并行调用并控制轮次。",
+                serial_subs.len(),
+                worst.conversation_id,
+                worst.model_variant,
+                worst.requests,
+                worst.single_tool_turns,
+                worst.avg_tools_per_turn
+            ),
+            metric: format!(
+                "{} 个串行子代理 · 最高 {} 轮（{} 轮单工具）",
+                serial_subs.len(),
+                worst.requests,
+                worst.single_tool_turns
+            ),
+            action_hint: None,
+        });
     }
 
     if let Some(comp) = &config.compact {
@@ -1655,6 +1759,7 @@ mod tests {
                 root_conversation_id: None,
                 title: None,
                 project_name: None,
+                earliest_request_ts: None,
             },
             overview: OverviewMetrics::default(),
             variant_efficiency: Vec::new(),
@@ -1682,6 +1787,9 @@ mod tests {
                     read_count: 20 + i,
                     distinct_conversations: 4,
                     avg_line_span: Some(120),
+                    root_reads: 2,
+                    subagent_reads: 18 + i,
+                    distinct_subagents: 3,
                 })
                 .collect(),
             tool_errors: Vec::new(),
@@ -1776,6 +1884,10 @@ mod tests {
         assert!(!global.session_trees[0].title.contains("user@corp.com"));
         assert_eq!(global.repeated_reads.len(), 1);
         assert_eq!(global.repeated_reads[0].avg_line_span, Some(100));
+        assert_eq!(global.repeated_reads[0].root_reads, 0);
+        assert_eq!(global.repeated_reads[0].subagent_reads, 4);
+        assert_eq!(global.repeated_reads[0].distinct_subagents, 1);
+        assert_eq!(global.scope.earliest_request_ts, Some(t0));
         assert!(global.budget.serialized_bytes <= GLOBAL_DIGEST_MAX_BYTES);
 
         let tree = build_advisor_digest(
@@ -1789,8 +1901,11 @@ mod tests {
         .unwrap();
         assert_eq!(tree.scope.kind, AdvisorScopeKind::SessionTree);
         assert_eq!(tree.scope.root_conversation_id.as_deref(), Some("root-1"));
+        assert_eq!(tree.scope.earliest_request_ts, Some(t0));
         assert!(!tree.phase_blocks.is_empty());
         assert_eq!(tree.top_subagents.len(), 1);
+        assert_eq!(tree.top_subagents[0].avg_tools_per_turn, 4.0);
+        assert_eq!(tree.top_subagents[0].single_tool_turns, 0);
         assert!(tree.budget.serialized_bytes <= SESSION_DIGEST_MAX_BYTES);
 
         let _ = fs::remove_dir_all(&dir);
@@ -2027,9 +2142,19 @@ mod tests {
             }),
             ..ConfigFootprint::default()
         };
+        let scope = AdvisorScope {
+            kind: AdvisorScopeKind::Global,
+            days: 14,
+            root_conversation_id: None,
+            title: None,
+            project_name: None,
+            earliest_request_ts: None,
+        };
         let findings = build_deterministic_findings(
             1_700_000_000,
+            &scope,
             &overview,
+            &[],
             &[],
             &CacheWasteSummary::default(),
             &[],
@@ -2054,7 +2179,9 @@ mod tests {
         };
         let findings_above = build_deterministic_findings(
             1_700_000_000,
+            &scope,
             &overview,
+            &[],
             &[],
             &CacheWasteSummary::default(),
             &[],
@@ -2066,5 +2193,89 @@ mod tests {
             .find(|f| f.id == "high_water_tail")
             .unwrap();
         assert_eq!(hw_above.action_hint.as_deref(), Some("tune_compact"));
+    }
+
+    #[test]
+    fn splits_root_vs_subagent_reads_suppresses_post_update_cfg_note_and_flags_serial_subagent() {
+        let now_ts = 1_700_010_000;
+        let cfg_updated_ts = now_ts - 3_600;
+        let post_update_scope = AdvisorScope {
+            kind: AdvisorScopeKind::SessionTree,
+            days: 14,
+            root_conversation_id: Some("root-1".to_string()),
+            title: Some("Review".to_string()),
+            project_name: Some("winkit".to_string()),
+            earliest_request_ts: Some(cfg_updated_ts + 600),
+        };
+        let pre_update_scope = AdvisorScope {
+            earliest_request_ts: Some(cfg_updated_ts - 600),
+            ..post_update_scope.clone()
+        };
+        let reads = vec![RepeatedReadHotspot {
+            path: "~/dev/winkit/runtime.rs".to_string(),
+            read_count: 12,
+            distinct_conversations: 4,
+            avg_line_span: Some(170),
+            root_reads: 6,
+            subagent_reads: 6,
+            distinct_subagents: 3,
+        }];
+        let subs = vec![SubagentHotspot {
+            conversation_id: "d1cb8eca".to_string(),
+            agent_name: "research".to_string(),
+            model_variant: "gemini-4-neon-high".to_string(),
+            requests: 24,
+            input_tokens: 156_000,
+            output_tokens: 45_000,
+            total_tokens: 2_400_000,
+            avg_tools_per_turn: 1.62,
+            single_tool_turns: 19,
+        }];
+        let cfg = ConfigFootprint {
+            context_mode_max_read_bytes: Some(65_536),
+            context_mode_updated_ts: Some(cfg_updated_ts),
+            ..ConfigFootprint::default()
+        };
+
+        let post_findings = build_deterministic_findings(
+            now_ts,
+            &post_update_scope,
+            &OverviewMetrics::default(),
+            &[],
+            &subs,
+            &CacheWasteSummary::default(),
+            &[],
+            &reads,
+            &cfg,
+        );
+        let rr_post = post_findings
+            .iter()
+            .find(|f| f.id == "repeated_file_reads")
+            .unwrap();
+        assert!(!rr_post.detail.contains("24h 内刚更新"));
+        assert!(rr_post.detail.contains("主会话 6 次 / 3 个子代理 6 次"));
+        let serial = post_findings
+            .iter()
+            .find(|f| f.id == "serial_subagent_chatter")
+            .unwrap();
+        assert!(serial.detail.contains("d1cb8eca"));
+        assert!(serial.detail.contains("19 轮仅调用 1 个工具"));
+
+        let pre_findings = build_deterministic_findings(
+            now_ts,
+            &pre_update_scope,
+            &OverviewMetrics::default(),
+            &[],
+            &[],
+            &CacheWasteSummary::default(),
+            &[],
+            &reads,
+            &cfg,
+        );
+        let rr_pre = pre_findings
+            .iter()
+            .find(|f| f.id == "repeated_file_reads")
+            .unwrap();
+        assert!(rr_pre.detail.contains("24h 内刚更新"));
     }
 }
