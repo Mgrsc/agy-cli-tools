@@ -5,11 +5,12 @@ use crate::accounts::{
 use crate::live_quota::refresh_single_account;
 use crate::paths::AppPaths;
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const WARMUP_ENDPOINTS: [&str; 2] = [
@@ -20,6 +21,12 @@ const WARMUP_ENDPOINTS: [&str; 2] = [
 const QUOTA_STALE_BEFORE_WARMUP_SECS: i64 = 600;
 const FULL_REMAINING_THRESHOLD: f64 = 0.999;
 const EXHAUSTED_THRESHOLD: f64 = 0.001;
+const FIVE_HOUR_WINDOW_SECS: i64 = 5 * 3600;
+const SLIDING_RESET_LOWER_TOLERANCE_SECS: i64 = 15;
+const SLIDING_RESET_UPPER_TOLERANCE_SECS: i64 = 120;
+const WARMUP_COOLDOWN_SECS: i64 = 300;
+
+static RECENT_WARMUPS: OnceLock<Mutex<HashMap<(String, PoolKind), i64>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WarmupEvent {
@@ -58,12 +65,45 @@ fn classify_model_pool(model: &ModelQuotaSnapshot) -> Option<PoolKind> {
     }
 }
 
-fn group_needs_5h_warmup(group: &QuotaGroupSnapshot) -> bool {
+fn is_unstarted_5h_reset(reset_time: &str, fetched_at: i64) -> bool {
+    let trimmed = reset_time.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) else {
+        return false;
+    };
+    let delta = dt.timestamp().saturating_sub(fetched_at);
+    (FIVE_HOUR_WINDOW_SECS - SLIDING_RESET_LOWER_TOLERANCE_SECS
+        ..=FIVE_HOUR_WINDOW_SECS + SLIDING_RESET_UPPER_TOLERANCE_SECS)
+        .contains(&delta)
+}
+
+fn is_pool_in_cooldown(account_id: &str, pool: PoolKind, now: i64) -> bool {
+    let map = RECENT_WARMUPS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, ts| now.saturating_sub(*ts) < WARMUP_COOLDOWN_SECS);
+    guard
+        .get(&(account_id.to_string(), pool))
+        .map(|ts| now.saturating_sub(*ts) < WARMUP_COOLDOWN_SECS)
+        .unwrap_or(false)
+}
+
+fn record_pool_warmup(account_id: &str, pool: PoolKind, now: i64) {
+    let map = RECENT_WARMUPS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, ts| now.saturating_sub(*ts) < WARMUP_COOLDOWN_SECS);
+    guard.insert((account_id.to_string(), pool), now);
+}
+
+fn group_needs_5h_warmup(group: &QuotaGroupSnapshot, fetched_at: i64) -> bool {
     let mut has_unstarted_5h = false;
     let mut weekly_exhausted = false;
     for b in &group.buckets {
         let w = b.window.to_lowercase();
-        if w == "5h" && b.remaining_fraction >= FULL_REMAINING_THRESHOLD && b.reset_time.trim().is_empty()
+        if w == "5h"
+            && b.remaining_fraction >= FULL_REMAINING_THRESHOLD
+            && is_unstarted_5h_reset(&b.reset_time, fetched_at)
         {
             has_unstarted_5h = true;
         }
@@ -134,7 +174,7 @@ fn pick_lightest_model(models: &[ModelQuotaSnapshot], pool: PoolKind) -> Option<
         .map(|m| m.name.clone())
 }
 
-fn select_warmup_models(account: &StoredAccount) -> Vec<String> {
+fn select_warmup_targets(account: &StoredAccount) -> Vec<(PoolKind, String)> {
     let Some(ref quota) = account.quota else {
         return Vec::new();
     };
@@ -148,15 +188,15 @@ fn select_warmup_models(account: &StoredAccount) -> Vec<String> {
     if !quota.groups.is_empty() {
         for group in &quota.groups {
             if let Some(pool) = classify_group_pool(group) {
-                if group_needs_5h_warmup(group) && seen_pools.insert(pool) {
+                if group_needs_5h_warmup(group, quota.fetched_at) && seen_pools.insert(pool) {
                     target_pools.push(pool);
                 }
             }
         }
     } else {
         for m in &quota.models {
-            let is_full_unstarted =
-                m.remaining_fraction >= FULL_REMAINING_THRESHOLD && m.reset_time.trim().is_empty();
+            let is_full_unstarted = m.remaining_fraction >= FULL_REMAINING_THRESHOLD
+                && is_unstarted_5h_reset(&m.reset_time, quota.fetched_at);
             if !is_full_unstarted {
                 continue;
             }
@@ -171,7 +211,7 @@ fn select_warmup_models(account: &StoredAccount) -> Vec<String> {
     let mut targets = Vec::new();
     for pool in target_pools {
         if let Some(model) = pick_lightest_model(&quota.models, pool) {
-            targets.push(model);
+            targets.push((pool, model));
         }
     }
     targets
@@ -291,8 +331,11 @@ pub async fn run_auto_warmup(client: &Client, paths: &AppPaths) -> Result<Vec<Wa
             continue;
         };
 
-        let models = select_warmup_models(&vault.accounts[idx]);
-        if models.is_empty() {
+        let targets: Vec<(PoolKind, String)> = select_warmup_targets(&vault.accounts[idx])
+            .into_iter()
+            .filter(|(pool, _)| !is_pool_in_cooldown(&account_id, *pool, Utc::now().timestamp()))
+            .collect();
+        if targets.is_empty() {
             continue;
         }
 
@@ -308,7 +351,7 @@ pub async fn run_auto_warmup(client: &Client, paths: &AppPaths) -> Result<Vec<Wa
                 events.push(WarmupEvent {
                     account_id,
                     email,
-                    model: models[0].clone(),
+                    model: targets[0].1.clone(),
                     triggered: false,
                     message: format!("token refresh failed: {e}"),
                 });
@@ -317,10 +360,11 @@ pub async fn run_auto_warmup(client: &Client, paths: &AppPaths) -> Result<Vec<Wa
         };
 
         let mut any_triggered = false;
-        for model in models {
+        for (pool, model) in targets {
             match send_minimal_warmup(client, &access_token, project_id.as_deref(), &model).await {
                 Ok(()) => {
                     any_triggered = true;
+                    record_pool_warmup(&account_id, pool, Utc::now().timestamp());
                     events.push(WarmupEvent {
                         account_id: account_id.clone(),
                         email: email.clone(),
@@ -447,7 +491,10 @@ mod tests {
             http_status: Some(200),
         });
 
-        let selected = select_warmup_models(&acc);
+        let selected: Vec<String> = select_warmup_targets(&acc)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect();
         assert_eq!(
             selected,
             vec![
@@ -459,8 +506,11 @@ mod tests {
 
     #[test]
     fn skips_pools_already_running_or_weekly_exhausted() {
+        let fetched_at = DateTime::parse_from_rfc3339("2026-12-30T12:00:00Z")
+            .unwrap()
+            .timestamp();
         let acc = account_with_quota(LiveQuotaSnapshot {
-            fetched_at: 100,
+            fetched_at,
             subscription_tier: "PRO".to_string(),
             raw_tier: "PRO".to_string(),
             project_id: None,
@@ -506,6 +556,80 @@ mod tests {
             http_status: Some(200),
         });
 
-        assert!(select_warmup_models(&acc).is_empty());
+        assert!(select_warmup_targets(&acc).is_empty());
+    }
+
+    #[test]
+    fn detects_sliding_5h_reset_time_as_unstarted_and_respects_bounds() {
+        let fetched_at = DateTime::parse_from_rfc3339("2027-01-02T03:57:18Z")
+            .unwrap()
+            .timestamp();
+
+        assert!(is_unstarted_5h_reset("", fetched_at));
+        assert!(is_unstarted_5h_reset("2027-01-02T08:57:19Z", fetched_at));
+        assert!(is_unstarted_5h_reset("2027-01-02T08:57:03Z", fetched_at));
+        assert!(!is_unstarted_5h_reset("2027-01-02T08:57:02Z", fetched_at));
+        assert!(is_unstarted_5h_reset("2027-01-02T08:59:18Z", fetched_at));
+        assert!(!is_unstarted_5h_reset("2027-01-02T08:59:19Z", fetched_at));
+        assert!(!is_unstarted_5h_reset("2027-01-04T14:18:11Z", fetched_at));
+        assert!(!is_unstarted_5h_reset("not-a-timestamp", fetched_at));
+
+        let acc = account_with_quota(LiveQuotaSnapshot {
+            fetched_at,
+            subscription_tier: "PRO".to_string(),
+            raw_tier: "PRO".to_string(),
+            project_id: None,
+            groups: vec![QuotaGroupSnapshot {
+                display_name: "Gemini Models".to_string(),
+                buckets: vec![
+                    QuotaBucketSnapshot {
+                        bucket_id: "gemini-5h".to_string(),
+                        display_name: "5h".to_string(),
+                        window: "5h".to_string(),
+                        remaining_fraction: 1.0,
+                        reset_time: "2027-01-02T08:57:19Z".to_string(),
+                    },
+                    QuotaBucketSnapshot {
+                        bucket_id: "gemini-weekly".to_string(),
+                        display_name: "7d".to_string(),
+                        window: "7d".to_string(),
+                        remaining_fraction: 1.0,
+                        reset_time: "2027-01-04T14:18:11Z".to_string(),
+                    },
+                ],
+            }],
+            models: vec![
+                model("gemini-4-carbon-high", "gemini-pro", 1.0, "2027-01-02T08:57:19Z"),
+                model("gemini-3.5-flash-lite", "gemini-flash", 1.0, "2027-01-02T08:57:19Z"),
+            ],
+            image_models: Vec::new(),
+            last_error: None,
+            http_status: Some(200),
+        });
+
+        assert_eq!(
+            select_warmup_targets(&acc),
+            vec![(PoolKind::Gemini, "gemini-3.5-flash-lite".to_string())]
+        );
+    }
+
+    #[test]
+    fn cooldown_blocks_immediate_repeat_and_expires_after_window() {
+        let acc_id = "acc-cooldown-test";
+        let base_ts = 1_800_000_000;
+        assert!(!is_pool_in_cooldown(acc_id, PoolKind::Gemini, base_ts));
+        record_pool_warmup(acc_id, PoolKind::Gemini, base_ts);
+        assert!(is_pool_in_cooldown(acc_id, PoolKind::Gemini, base_ts + 1));
+        assert!(is_pool_in_cooldown(
+            acc_id,
+            PoolKind::Gemini,
+            base_ts + WARMUP_COOLDOWN_SECS - 1
+        ));
+        assert!(!is_pool_in_cooldown(acc_id, PoolKind::Claude, base_ts + 1));
+        assert!(!is_pool_in_cooldown(
+            acc_id,
+            PoolKind::Gemini,
+            base_ts + WARMUP_COOLDOWN_SECS
+        ));
     }
 }

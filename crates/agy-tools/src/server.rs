@@ -381,6 +381,13 @@ pub async fn run_server(paths: AppPaths, host: String, port: u16) -> Result<()> 
             }
             if let Ok(events) = run_auto_warmup(&warmup_bg.http, &warmup_bg.paths).await {
                 if !events.is_empty() {
+                    for ev in &events {
+                        let status = if ev.triggered { "triggered" } else { "failed" };
+                        eprintln!(
+                            "auto-warmup {status}: {} ({}) - {}",
+                            ev.email, ev.model, ev.message
+                        );
+                    }
                     let _ = warmup_bg.events_tx.send(SseMessage {
                         event: "accounts".to_string(),
                         data: json!({ "kind": "warmup", "count": events.len() }).to_string(),
