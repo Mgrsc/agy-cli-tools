@@ -28,6 +28,18 @@ pub struct TranscriptSummary {
     pub session_start_ts: f64,
     pub last_planner_model: Option<String>,
     pub last_planner_step: Option<i64>,
+    pub last_checkpoint_step: Option<i64>,
+    pub last_checkpoint_output_tokens: Option<u64>,
+}
+
+impl TranscriptSummary {
+    pub fn is_post_compact(&self) -> bool {
+        match (self.last_checkpoint_step, self.last_planner_step) {
+            (Some(cp), Some(planner)) => cp > planner,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
 }
 
 pub fn now_unix_ts() -> f64 {
@@ -106,19 +118,20 @@ pub fn parse_transcript(payload: &Payload, now_ts: f64) -> TranscriptSummary {
     parse_transcript_file(&path, payload.agent_state.as_deref().unwrap_or(""), now_ts)
 }
 
-pub fn read_last_planner_turn(payload: &Payload) -> (Option<String>, Option<i64>) {
+pub fn read_transcript_tail_state(payload: &Payload) -> TranscriptSummary {
     let Some(path) = resolve_transcript_path(payload) else {
-        return (None, None);
+        return TranscriptSummary::default();
     };
-    read_last_planner_turn_file(&path)
+    read_transcript_tail_state_file(&path)
 }
 
-pub fn read_last_planner_turn_file(path: &Path) -> (Option<String>, Option<i64>) {
+pub fn read_transcript_tail_state_file(path: &Path) -> TranscriptSummary {
+    let mut summary = TranscriptSummary::default();
     let Ok(mut file) = File::open(path) else {
-        return (None, None);
+        return summary;
     };
     let Ok(meta) = file.metadata() else {
-        return (None, None);
+        return summary;
     };
     let size = meta.len();
     let mut raw_bytes = Vec::new();
@@ -127,40 +140,62 @@ pub fn read_last_planner_turn_file(path: &Path) -> (Option<String>, Option<i64>)
             .seek(SeekFrom::Start(size - LAST_PLANNER_TAIL_BYTES))
             .is_err()
         {
-            return (None, None);
+            return summary;
         }
         let mut reader = BufReader::new(file);
         let mut discard = Vec::new();
         let _ = reader.read_until(b'\n', &mut discard);
         let _ = reader.read_to_end(&mut raw_bytes);
     } else if file.read_to_end(&mut raw_bytes).is_err() {
-        return (None, None);
+        return summary;
     }
 
     let text = String::from_utf8_lossy(&raw_bytes);
     for line in text.lines().rev() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains("PLANNER_RESPONSE") {
+        if trimmed.is_empty()
+            || (!trimmed.contains("PLANNER_RESPONSE") && !trimmed.contains("CHECKPOINT"))
+        {
             continue;
         }
         let Ok(step) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        if step.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
-            continue;
-        }
-        let model = step
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let step_idx = step.get("step_index").and_then(Value::as_i64);
-        if model.is_some() || step_idx.is_some() {
-            return (model, step_idx);
+        match step.get("type").and_then(Value::as_str) {
+            Some("PLANNER_RESPONSE") => {
+                summary.last_planner_model = step
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                summary.last_planner_step = step.get("step_index").and_then(Value::as_i64);
+                if summary.last_planner_model.is_some() || summary.last_planner_step.is_some() {
+                    break;
+                }
+            }
+            Some("CHECKPOINT")
+                if summary.last_checkpoint_step.is_none()
+                    && step.get("status").and_then(Value::as_str) == Some("DONE") =>
+            {
+                summary.last_checkpoint_step = step.get("step_index").and_then(Value::as_i64);
+                summary.last_checkpoint_output_tokens =
+                    step.get("output_tokens").and_then(Value::as_u64);
+            }
+            _ => {}
         }
     }
-    (None, None)
+    summary
+}
+
+pub fn read_last_planner_turn(payload: &Payload) -> (Option<String>, Option<i64>) {
+    let summary = read_transcript_tail_state(payload);
+    (summary.last_planner_model, summary.last_planner_step)
+}
+
+pub fn read_last_planner_turn_file(path: &Path) -> (Option<String>, Option<i64>) {
+    let summary = read_transcript_tail_state_file(path);
+    (summary.last_planner_model, summary.last_planner_step)
 }
 
 pub fn parse_transcript_file(path: &Path, agent_state: &str, now_ts: f64) -> TranscriptSummary {
@@ -263,6 +298,15 @@ pub fn parse_transcript_file(path: &Path, agent_state: &str, now_ts: f64) -> Tra
                                 }
                             }
                         }
+                    }
+                }
+            }
+            "CHECKPOINT" => {
+                if status == "DONE" {
+                    if let Some(idx) = step.get("step_index").and_then(Value::as_i64) {
+                        summary.last_checkpoint_step = Some(idx);
+                        summary.last_checkpoint_output_tokens =
+                            step.get("output_tokens").and_then(Value::as_u64);
                     }
                 }
             }
@@ -539,4 +583,76 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let doy = (153 * m + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn write_temp_transcript(tag: &str, lines: &[&str]) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("agy_statusline_{tag}_{nanos}.jsonl"));
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        path
+    }
+
+    #[test]
+    fn detects_post_compact_state_across_full_and_tail_parsers() {
+        let path = write_temp_transcript(
+            "post_compact",
+            &[
+                r#"{"step_index":87,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-medium","input_tokens":5406,"cache_read_tokens":182085}"#,
+                r#"{"step_index":88,"type":"USER_INPUT","status":"DONE"}"#,
+                r#"{"step_index":89,"type":"CHECKPOINT","status":"DONE","input_tokens":188616,"cache_read_tokens":0,"output_tokens":3778}"#,
+            ],
+        );
+
+        let full = parse_transcript_file(&path, "idle", 100.0);
+        let tail = read_transcript_tail_state_file(&path);
+        for s in [&full, &tail] {
+            assert!(s.is_post_compact());
+            assert_eq!(s.last_planner_step, Some(87));
+            assert_eq!(s.last_checkpoint_step, Some(89));
+            assert_eq!(s.last_checkpoint_output_tokens, Some(3778));
+            assert_eq!(s.last_planner_model.as_deref(), Some("gemini-4-neon-medium"));
+        }
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clears_post_compact_state_after_next_planner_turn_and_ignores_incomplete_checkpoint() {
+        let incomplete = write_temp_transcript(
+            "incomplete_compact",
+            &[
+                r#"{"step_index":87,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-medium"}"#,
+                r#"{"step_index":89,"type":"CHECKPOINT","status":"RUNNING","output_tokens":0}"#,
+            ],
+        );
+        assert!(!parse_transcript_file(&incomplete, "working", 100.0).is_post_compact());
+        assert!(!read_transcript_tail_state_file(&incomplete).is_post_compact());
+        let _ = fs::remove_file(&incomplete);
+
+        let resumed = write_temp_transcript(
+            "resumed_after_compact",
+            &[
+                r#"{"step_index":87,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-medium"}"#,
+                r#"{"step_index":89,"type":"CHECKPOINT","status":"DONE","output_tokens":3778}"#,
+                r#"{"step_index":90,"type":"USER_INPUT","status":"DONE"}"#,
+                r#"{"step_index":91,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-medium","input_tokens":32026}"#,
+            ],
+        );
+        let full = parse_transcript_file(&resumed, "idle", 100.0);
+        let tail = read_transcript_tail_state_file(&resumed);
+        assert!(!full.is_post_compact());
+        assert!(!tail.is_post_compact());
+        assert_eq!(full.last_planner_step, Some(91));
+        assert_eq!(tail.last_planner_step, Some(91));
+        let _ = fs::remove_file(&resumed);
+    }
 }

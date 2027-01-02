@@ -4,7 +4,9 @@ use agy_statusline::payload::Payload;
 use agy_statusline::render::render_hud;
 use agy_statusline::telemetry;
 use agy_statusline::theme::Theme;
-use agy_statusline::transcript::{now_unix_ts, parse_transcript, AgentActivity, TranscriptSummary};
+use agy_statusline::transcript::{
+    now_unix_ts, parse_transcript, read_transcript_tail_state, AgentActivity, TranscriptSummary,
+};
 use agy_statusline::variant::{detect_live_variant_with_transcript, ModelVariantInfo};
 use std::env;
 use std::io::{self, Read};
@@ -60,12 +62,11 @@ fn run_stdin() {
     let transcript = if cfg.show_activity_line {
         parse_transcript(&payload, now_ts)
     } else {
-        TranscriptSummary::default()
+        read_transcript_tail_state(&payload)
     };
 
     let model_variant = if cfg.show_model_variant {
-        let transcript_opt = cfg.show_activity_line.then_some(&transcript);
-        detect_live_variant_with_transcript(&payload, &cdir, transcript_opt)
+        detect_live_variant_with_transcript(&payload, &cdir, Some(&transcript))
     } else {
         None
     };

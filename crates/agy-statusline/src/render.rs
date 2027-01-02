@@ -162,10 +162,54 @@ pub fn render_hud(
         .flatten();
     let compact_ref = compact_override.as_deref();
 
-    let ctx_full = render_context(payload, cfg, theme, bar_w, true, cfg.show_cache_hit, compact_ref);
-    let ctx_cache = render_context(payload, cfg, theme, bar_w, false, cfg.show_cache_hit, compact_ref);
-    let ctx_short = render_context(payload, cfg, theme, bar_w, false, false, compact_ref);
-    let ctx_mini = render_context(payload, cfg, theme, 0, false, false, compact_ref);
+    let ctx_full = render_context(
+        payload,
+        transcript,
+        cfg,
+        theme,
+        ContextRenderOpts {
+            bar_w,
+            show_ratio: true,
+            show_cache: cfg.show_cache_hit,
+        },
+        compact_ref,
+    );
+    let ctx_cache = render_context(
+        payload,
+        transcript,
+        cfg,
+        theme,
+        ContextRenderOpts {
+            bar_w,
+            show_ratio: false,
+            show_cache: cfg.show_cache_hit,
+        },
+        compact_ref,
+    );
+    let ctx_short = render_context(
+        payload,
+        transcript,
+        cfg,
+        theme,
+        ContextRenderOpts {
+            bar_w,
+            show_ratio: false,
+            show_cache: false,
+        },
+        compact_ref,
+    );
+    let ctx_mini = render_context(
+        payload,
+        transcript,
+        cfg,
+        theme,
+        ContextRenderOpts {
+            bar_w: 0,
+            show_ratio: false,
+            show_cache: false,
+        },
+        compact_ref,
+    );
 
     let pools = select_quota_pools(payload.quota.as_ref(), &parsed_model, orch_roles.as_ref());
     let quota_full = render_quota_pools(&pools, cfg, theme, cfg.show_quota_reset, true);
@@ -991,18 +1035,37 @@ fn resolve_context_metrics(
     Some((pct, used, effective_limit))
 }
 
-fn render_context(
-    payload: &Payload,
-    cfg: &Config,
-    theme: &Theme,
+#[derive(Clone, Copy)]
+struct ContextRenderOpts {
     bar_w: usize,
     show_ratio: bool,
     show_cache: bool,
+}
+
+fn render_context(
+    payload: &Payload,
+    transcript: &TranscriptSummary,
+    cfg: &Config,
+    theme: &Theme,
+    opts: ContextRenderOpts,
     compact_override: Option<&str>,
 ) -> String {
     let Some(ctx) = &payload.context_window else {
         return String::new();
     };
+    if transcript.is_post_compact() {
+        let mut parts = vec![theme.fg("ctx", Role::Muted, false)];
+        if opts.bar_w > 0 {
+            parts.push(make_bar(0.0, Role::Green, theme, opts.bar_w, &cfg.bar_style));
+        }
+        parts.push(theme.fg("compacted", Role::Green, false));
+        if opts.show_ratio {
+            if let Some(sum_tokens) = transcript.last_checkpoint_output_tokens.filter(|&n| n > 0) {
+                parts.push(theme.fg(&format!("(sum {})", format_tokens(sum_tokens)), Role::Subtext, false));
+            }
+        }
+        return parts.join(" ");
+    }
     let Some((pct, used, limit)) = resolve_context_metrics(ctx, compact_override) else {
         return String::new();
     };
@@ -1018,13 +1081,13 @@ fn render_context(
     };
 
     let mut parts = vec![theme.fg("ctx", Role::Muted, false)];
-    if bar_w > 0 {
-        parts.push(make_bar(pct, role, theme, bar_w, &cfg.bar_style));
+    if opts.bar_w > 0 {
+        parts.push(make_bar(pct, role, theme, opts.bar_w, &cfg.bar_style));
     }
     let pct_txt = format!("{}%", pct.round() as u64);
     parts.push(theme.fg(&pct_txt, role, bold));
 
-    let cache_pct = if show_cache {
+    let cache_pct = if opts.show_cache {
         ctx.current_usage.as_ref().and_then(|c| {
             let read = c.cache_read_input_tokens.unwrap_or(0);
             let total =
@@ -1039,7 +1102,7 @@ fn render_context(
         None
     };
 
-    match (show_ratio, cache_pct) {
+    match (opts.show_ratio, cache_pct) {
         (true, Some(cp)) => {
             let ratio = format!("{}/{}", format_tokens(used), format_tokens(limit));
             parts.push(format!(
@@ -1818,13 +1881,18 @@ mod tests {
         )
         .unwrap();
 
+        let empty_summary = TranscriptSummary::default();
+        let full_opts = ContextRenderOpts {
+            bar_w: 6,
+            show_ratio: true,
+            show_cache: true,
+        };
         let with_override = strip_ansi(&render_context(
             &payload,
+            &empty_summary,
             &cfg,
             &theme,
-            6,
-            true,
-            true,
+            full_opts,
             Some("150K"),
         ));
         assert!(with_override.contains("100%"), "got: {with_override}");
@@ -1833,11 +1901,10 @@ mod tests {
 
         let without_override = strip_ansi(&render_context(
             &payload,
+            &empty_summary,
             &cfg,
             &theme,
-            6,
-            true,
-            true,
+            full_opts,
             None,
         ));
         assert!(without_override.contains("(148k/1M · C 98%)"), "got: {without_override}");
@@ -1853,13 +1920,102 @@ mod tests {
         .unwrap();
         let fallback_override = strip_ansi(&render_context(
             &no_current_usage,
+            &empty_summary,
             &cfg,
             &theme,
-            6,
-            true,
-            true,
+            full_opts,
             Some("250K"),
         ));
         assert!(fallback_override.contains("(250k/250k)"), "got: {fallback_override}");
+    }
+
+    #[test]
+    fn render_context_shows_compacted_until_next_planner_turn() {
+        let cfg = Config::default();
+        let theme = Theme::resolve("tokyo-night", Path::new("/nonexistent"));
+        let stale_payload: Payload = serde_json::from_str(
+            r#"{
+              "context_window": {
+                "context_window_size": 1048576,
+                "used_percentage": 97.0,
+                "current_usage": {
+                  "input_tokens": 5406,
+                  "cache_creation_input_tokens": 0,
+                  "cache_read_input_tokens": 212800
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let post_compact = TranscriptSummary {
+            last_planner_step: Some(87),
+            last_checkpoint_step: Some(89),
+            last_checkpoint_output_tokens: Some(3778),
+            ..TranscriptSummary::default()
+        };
+
+        let full = strip_ansi(&render_context(
+            &stale_payload,
+            &post_compact,
+            &cfg,
+            &theme,
+            ContextRenderOpts {
+                bar_w: 6,
+                show_ratio: true,
+                show_cache: true,
+            },
+            Some("225K"),
+        ));
+        assert_eq!(full, "ctx ▱▱▱▱▱▱ compacted (sum 3.8k)");
+
+        let compact = strip_ansi(&render_context(
+            &stale_payload,
+            &post_compact,
+            &cfg,
+            &theme,
+            ContextRenderOpts {
+                bar_w: 6,
+                show_ratio: false,
+                show_cache: true,
+            },
+            Some("225K"),
+        ));
+        assert_eq!(compact, "ctx ▱▱▱▱▱▱ compacted");
+
+        let mini = strip_ansi(&render_context(
+            &stale_payload,
+            &post_compact,
+            &cfg,
+            &theme,
+            ContextRenderOpts {
+                bar_w: 0,
+                show_ratio: false,
+                show_cache: false,
+            },
+            Some("225K"),
+        ));
+        assert_eq!(mini, "ctx compacted");
+
+        let resumed = TranscriptSummary {
+            last_planner_step: Some(91),
+            last_checkpoint_step: Some(89),
+            last_checkpoint_output_tokens: Some(3778),
+            ..TranscriptSummary::default()
+        };
+        let after_reply = strip_ansi(&render_context(
+            &stale_payload,
+            &resumed,
+            &cfg,
+            &theme,
+            ContextRenderOpts {
+                bar_w: 6,
+                show_ratio: true,
+                show_cache: true,
+            },
+            Some("225K"),
+        ));
+        assert!(after_reply.contains("97%"), "got: {after_reply}");
+        assert!(!after_reply.contains("compacted"), "got: {after_reply}");
     }
 }
