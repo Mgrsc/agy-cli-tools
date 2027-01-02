@@ -1,6 +1,6 @@
 use crate::pricing::{ModelPrice, PricingEngine};
 use anyhow::Result;
-use chrono::{Duration, Local, NaiveDate, TimeZone};
+use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -357,9 +357,22 @@ pub struct QuotaPoolLatest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QuotaPoolCycleStats {
+    pub account_email: String,
+    pub pool: String,
+    pub completed_cycles: u64,
+    pub last_reset_ts: Option<i64>,
+    pub last_wasted_pct: Option<f64>,
+    pub avg_wasted_pct: Option<f64>,
+    pub avg_utilization_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QuotaOverview {
     pub latest: Vec<QuotaPoolLatest>,
     pub history: Vec<QuotaPoint>,
+    #[serde(default)]
+    pub cycles: Vec<QuotaPoolCycleStats>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1562,6 +1575,121 @@ fn downsample_quota_points(points: Vec<QuotaPoint>, max_points: usize) -> Vec<Qu
     selected
 }
 
+const QUOTA_CYCLE_LOOKBACK_HOURS: i64 = 24 * 30;
+const QUOTA_ACTIVE_THRESHOLD: f64 = 0.995;
+const WEEKLY_RESET_MIN_GAP_SECS: i64 = 86_400;
+const SHORT_RESET_MIN_GAP_SECS: i64 = 7_200;
+
+fn is_weekly_quota_pool(pool: &str) -> bool {
+    let lower = pool.to_lowercase();
+    lower.contains("week") || lower.ends_with("-7d")
+}
+
+fn parse_rfc3339_ts(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
+fn compute_quota_cycles(
+    conn: &Connection,
+    now_ts: i64,
+    lookback_hours: i64,
+    account: Option<&str>,
+) -> Result<Vec<QuotaPoolCycleStats>> {
+    let since_ts = if lookback_hours > 0 {
+        now_ts.saturating_sub(lookback_hours.saturating_mul(3600))
+    } else {
+        0
+    };
+
+    let mut where_clause = String::from(
+        "WHERE ts >= ? AND account_email != '' AND reset_time != '' AND remaining_fraction < ?",
+    );
+    let mut vals: Vec<SqlValue> = vec![
+        SqlValue::Integer(since_ts),
+        SqlValue::Real(QUOTA_ACTIVE_THRESHOLD),
+    ];
+    if let Some(acc) = account.map(str::trim).filter(|s| !s.is_empty() && *s != "(unknown)") {
+        where_clause.push_str(" AND account_email = ?");
+        vals.push(SqlValue::Text(acc.to_string()));
+    }
+
+    let sql = format!(
+        "SELECT account_email, pool, remaining_fraction, reset_time
+         FROM quota_snapshots
+         {where_clause}
+         ORDER BY account_email ASC, pool ASC, ts ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(vals.iter()), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, f64>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+
+    let mut grouped: BTreeMap<(String, String), Vec<(i64, f64)>> = BTreeMap::new();
+    for row in rows.flatten() {
+        let (account_email, pool, rem, reset_time) = row;
+        let Some(reset_ts) = parse_rfc3339_ts(&reset_time) else {
+            continue;
+        };
+        let min_gap = if is_weekly_quota_pool(&pool) {
+            WEEKLY_RESET_MIN_GAP_SECS
+        } else {
+            SHORT_RESET_MIN_GAP_SECS
+        };
+        let cycles = grouped.entry((account_email, pool)).or_default();
+        match cycles.last_mut() {
+            Some(last) if reset_ts.saturating_sub(last.0) <= min_gap => {
+                if rem < last.1 {
+                    last.1 = rem;
+                }
+            }
+            _ => cycles.push((reset_ts, rem)),
+        }
+    }
+
+    let mut out = Vec::with_capacity(grouped.len());
+    for ((account_email, pool), cycles) in grouped {
+        let completed: Vec<(i64, f64)> = cycles
+            .into_iter()
+            .filter(|(reset_ts, _)| *reset_ts <= now_ts)
+            .collect();
+        if completed.is_empty() {
+            continue;
+        }
+        let completed_cycles = completed.len() as u64;
+        let last = completed.last().copied();
+        let last_reset_ts = last.map(|(ts, _)| ts);
+        let last_wasted_pct = last.map(|(_, rem)| round2((rem * 100.0).clamp(0.0, 100.0)));
+        let sum_wasted: f64 = completed
+            .iter()
+            .map(|(_, rem)| (rem * 100.0).clamp(0.0, 100.0))
+            .sum();
+        let avg_wasted = round2(sum_wasted / completed_cycles as f64);
+        let avg_util = round2((100.0 - avg_wasted).clamp(0.0, 100.0));
+        out.push(QuotaPoolCycleStats {
+            account_email,
+            pool,
+            completed_cycles,
+            last_reset_ts,
+            last_wasted_pct,
+            avg_wasted_pct: Some(avg_wasted),
+            avg_utilization_pct: Some(avg_util),
+        });
+    }
+
+    Ok(out)
+}
+
 pub fn get_quota_overview(
     conn: &Connection,
     range_hours: i64,
@@ -1678,7 +1806,15 @@ pub fn get_quota_overview(
     }
     history.sort_by_key(|p| p.ts);
 
-    Ok(QuotaOverview { latest, history })
+    let now_ts = Local::now().timestamp();
+    let cycle_lookback = clamped_hours.max(QUOTA_CYCLE_LOOKBACK_HOURS);
+    let cycles = compute_quota_cycles(conn, now_ts, cycle_lookback, account)?;
+
+    Ok(QuotaOverview {
+        latest,
+        history,
+        cycles,
+    })
 }
 
 pub fn get_pricing_overview(conn: &Connection, pricing: &PricingEngine) -> Result<PricingOverview> {
@@ -2073,6 +2209,58 @@ mod tests {
             .variants
             .iter()
             .any(|v| v.variant == "t1" && v.requests == 1));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn quota_cycles_track_last_reset_and_waste_without_idle_drift() {
+        let now = Local::now().timestamp();
+        let path =
+            std::env::temp_dir().join(format!("agy_quota_cycles_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let conn = crate::db::open_stats_db(&path).unwrap();
+
+        let past_reset_1 = chrono::DateTime::from_timestamp(now - 10 * 86_400, 0)
+            .unwrap()
+            .to_rfc3339();
+        let past_reset_2 = chrono::DateTime::from_timestamp(now - 3 * 86_400, 0)
+            .unwrap()
+            .to_rfc3339();
+        let idle_drift_reset = chrono::DateTime::from_timestamp(now - 2 * 86_400, 0)
+            .unwrap()
+            .to_rfc3339();
+        let future_reset = chrono::DateTime::from_timestamp(now + 4 * 86_400, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let rows = [
+            (now - 11 * 86_400, "a@example.com", "gemini-weekly", 0.40, past_reset_1.as_str()),
+            (now - 11 * 86_400 + 60, "a@example.com", "gemini-weekly", 0.85, past_reset_1.as_str()),
+            (now - 10 * 86_400 - 60, "a@example.com", "gemini-weekly", 0.10, past_reset_1.as_str()),
+            (now - 4 * 86_400, "a@example.com", "gemini-weekly", 0.30, past_reset_2.as_str()),
+            (now - 2 * 86_400 - 300, "a@example.com", "gemini-weekly", 1.00, idle_drift_reset.as_str()),
+            (now - 600, "a@example.com", "gemini-weekly", 0.65, future_reset.as_str()),
+        ];
+        for (ts, email, pool, rem, rt) in rows {
+            conn.execute(
+                "INSERT INTO quota_snapshots (ts, account_email, pool, remaining_fraction, reset_time, reset_in_seconds)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                rusqlite::params![ts, email, pool, rem, rt],
+            )
+            .unwrap();
+        }
+
+        let overview = get_quota_overview(&conn, 24, None).unwrap();
+        assert_eq!(overview.cycles.len(), 1);
+        let cycle = &overview.cycles[0];
+        assert_eq!(cycle.account_email, "a@example.com");
+        assert_eq!(cycle.pool, "gemini-weekly");
+        assert_eq!(cycle.completed_cycles, 2);
+        assert_eq!(cycle.last_reset_ts, Some(now - 3 * 86_400));
+        assert_eq!(cycle.last_wasted_pct, Some(30.0));
+        assert_eq!(cycle.avg_wasted_pct, Some(20.0));
+        assert_eq!(cycle.avg_utilization_pct, Some(80.0));
 
         let _ = std::fs::remove_file(&path);
     }

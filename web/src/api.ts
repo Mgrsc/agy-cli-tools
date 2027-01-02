@@ -594,6 +594,44 @@ function jsonInit(method: string, body: unknown): RequestInit {
   };
 }
 
+export interface QuotaPoint {
+  ts: number;
+  account_email: string;
+  pool: string;
+  remaining_fraction: number;
+  reset_time: string;
+  reset_in_seconds: number;
+  model: string;
+  plan_tier: string;
+}
+
+export interface QuotaPoolLatest {
+  account_email: string;
+  pool: string;
+  remaining_fraction: number;
+  reset_time: string;
+  reset_in_seconds: number;
+  updated_ts: number;
+  burn_rate_per_hour_pct: number | null;
+  eta_empty_hours: number | null;
+}
+
+export interface QuotaPoolCycleStats {
+  account_email: string;
+  pool: string;
+  completed_cycles: number;
+  last_reset_ts: number | null;
+  last_wasted_pct: number | null;
+  avg_wasted_pct: number | null;
+  avg_utilization_pct: number | null;
+}
+
+export interface QuotaOverview {
+  latest: QuotaPoolLatest[];
+  history: QuotaPoint[];
+  cycles: QuotaPoolCycleStats[];
+}
+
 export const api = {
   updateCheck: () => fetchJson<UpdateInfo>("/api/update/check"),
   updateApply: () => fetchJson<UpdateApplyResult>("/api/update/apply", { method: "POST" }),
@@ -606,6 +644,8 @@ export const api = {
   models: (f: FilterState) => fetchJson<ModelRow[]>(`/api/models${buildQuery({ ...f })}`),
   projects: (f: FilterState) => fetchJson<ProjectRow[]>(`/api/projects${buildQuery({ ...f })}`),
   accounts: (f: FilterState) => fetchJson<AccountRow[]>(`/api/accounts${buildQuery({ ...f })}`),
+  quota: (hours = 168, account?: string) =>
+    fetchJson<QuotaOverview>(`/api/quota${buildQuery({ hours, account })}`),
   sessions: (f: FilterState, includeSubagents: boolean, sort: string, limit = 120) =>
     fetchJson<SessionRow[]>(
       `/api/sessions${buildQuery({ ...f, include_subagents: includeSubagents, sort, limit })}`

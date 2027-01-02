@@ -21,6 +21,7 @@ import { VaultAccount, VaultOverviewResponse, api, fmtRelativeTs } from "../api"
 import { copyText } from "../lib/clipboard";
 import { pushToast } from "../lib/toast";
 import { ImportAccountModal, OAuthAccountModal } from "../components/quota/AccountModals";
+import { QuotaAnalyticsSection } from "../components/quota/QuotaAnalyticsSection";
 import {
   ImageQuotaRows,
   PoolQuotaRows,
@@ -1094,6 +1095,8 @@ export function AccountsQuotaView({
           })}
         </div>
       )}
+
+      <QuotaAnalyticsSection vault={vault} nowMs={nowMs} />
 
       {rowMenu && activeMenuAccount && (
         <div
