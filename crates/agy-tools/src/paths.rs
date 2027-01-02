@@ -12,6 +12,7 @@ pub struct AppPaths {
     pub pricing_custom: PathBuf,
     pub pricing_cache: PathBuf,
     pub accounts_vault: PathBuf,
+    pub warmup_config: PathBuf,
     pub active_cache: PathBuf,
     pub agy_token_unified: PathBuf,
     pub agy_token_legacy: PathBuf,
@@ -71,6 +72,13 @@ impl AppPaths {
             .map(PathBuf::from)
             .unwrap_or_else(|| cli_dir.join("agy-tools-accounts.json"));
 
+        let warmup_config = env::var("AGY_TOOLS_WARMUP_CONFIG")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| cli_dir.join("agy-tools-warmup.json"));
+
         let statusline_config = env::var("AGY_STATUSLINE_CONFIG")
             .ok()
             .map(|v| v.trim().to_string())
@@ -87,6 +95,7 @@ impl AppPaths {
             pricing_custom: cli_dir.join("agy-stats-pricing.json"),
             pricing_cache: cli_dir.join("agy-stats-pricing-cache.json"),
             accounts_vault,
+            warmup_config,
             active_cache: cli_dir.join("agy-tools-active.json"),
             agy_token_unified: cli_dir.join("antigravity-oauth-token-unified"),
             agy_token_legacy: cli_dir.join("antigravity-oauth-token"),

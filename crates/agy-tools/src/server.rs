@@ -30,7 +30,7 @@ use crate::statusline::{
     UpdateStatuslinePayload,
 };
 use crate::update::{apply_update, check_update, UpdateInfo};
-use crate::warmup::run_auto_warmup;
+use crate::warmup::run_auto_warmup_with_options;
 use anyhow::Result;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode, Uri};
@@ -54,6 +54,7 @@ use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 
 mod config_api;
+mod warmup_api;
 
 #[derive(Embed)]
 #[folder = "../../web/dist"]
@@ -369,7 +370,7 @@ pub async fn run_server(paths: AppPaths, host: String, port: u16) -> Result<()> 
     let warmup_bg = Arc::clone(&state);
     let mut warmup_shutdown = shutdown_tx.subscribe();
     let warmup_handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(900));
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
         interval.tick().await;
         loop {
             tokio::select! {
@@ -379,7 +380,9 @@ pub async fn run_server(paths: AppPaths, host: String, port: u16) -> Result<()> 
             if *warmup_shutdown.borrow() {
                 break;
             }
-            if let Ok(events) = run_auto_warmup(&warmup_bg.http, &warmup_bg.paths).await {
+            if let Ok(events) =
+                run_auto_warmup_with_options(&warmup_bg.http, &warmup_bg.paths, true).await
+            {
                 if !events.is_empty() {
                     for ev in &events {
                         let status = if ev.triggered { "triggered" } else { "failed" };
@@ -465,6 +468,7 @@ pub async fn run_server(paths: AppPaths, host: String, port: u16) -> Result<()> 
         .route("/api/statusline/reset", post(api_statusline_reset))
         .route("/api/statusline/preview", post(api_statusline_preview))
         .merge(config_api::routes())
+        .merge(warmup_api::routes())
         .fallback(serve_spa)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -977,10 +981,29 @@ async fn api_vault_refresh(
     })))
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct WarmupTriggerPayload {
+    #[serde(default)]
+    respect_schedule: bool,
+}
+
 async fn api_vault_warmup(
     State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let events = run_auto_warmup(&state.http, &state.paths)
+    let respect_schedule = if body.is_empty() {
+        false
+    } else {
+        serde_json::from_slice::<WarmupTriggerPayload>(&body)
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid warmup request body: {e}") })),
+                )
+            })?
+            .respect_schedule
+    };
+    let events = run_auto_warmup_with_options(&state.http, &state.paths, respect_schedule)
         .await
         .map_err(api_err)?;
     if !events.is_empty() {

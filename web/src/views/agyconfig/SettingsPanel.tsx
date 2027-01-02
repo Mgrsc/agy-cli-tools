@@ -10,6 +10,7 @@ import {
 } from "../../api";
 import { COMPACT_VAR, EnvSection } from "./EnvSection";
 import { ModelCombobox } from "./ModelCombobox";
+import { WarmupSchedulePanel } from "../../components/quota/WarmupSchedulePanel";
 import { pushToast } from "../../lib/toast";
 import {
   Badge,
@@ -26,7 +27,7 @@ import {
 
 const FLASH_AUTO_DISMISS_MS = 4000;
 
-type SectionId = "models" | "safety" | "appearance" | "editor" | "env";
+type SectionId = "models" | "safety" | "appearance" | "editor" | "env" | "warmup";
 
 const SECTIONS: Array<{ id: SectionId; label: string }> = [
   { id: "models", label: "模型与编排" },
@@ -34,9 +35,10 @@ const SECTIONS: Array<{ id: SectionId; label: string }> = [
   { id: "appearance", label: "外观与通知" },
   { id: "editor", label: "编辑器与会话" },
   { id: "env", label: "环境变量" },
+  { id: "warmup", label: "自动预热" },
 ];
 
-const PATCH_KEY_SECTION: Record<string, Exclude<SectionId, "env">> = {
+const PATCH_KEY_SECTION: Record<string, Exclude<SectionId, "env" | "warmup">> = {
   model: "models",
   modelProvider: "models",
   "orchestrator.planner": "models",
@@ -502,6 +504,7 @@ export function SettingsPanel({
       appearance: 0,
       editor: 0,
       env: 0,
+      warmup: 0,
     };
     for (const key of patchKeys) {
       const sec = PATCH_KEY_SECTION[key];
@@ -1154,7 +1157,7 @@ export function SettingsPanel({
         </SectionCard>
       )}
 
-      {draft && section !== "env" && (
+      {draft && section !== "env" && section !== "warmup" && (
         <>
           <div className="sticky bottom-3 z-10 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-[var(--bg-elevated)]/95 px-4 py-3 shadow-md backdrop-blur dark:border-white/10 dark:bg-[#141519]/95">
             <div className="flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300">
@@ -1206,6 +1209,8 @@ export function SettingsPanel({
           onRefreshCompactAnalysis={loadCompactAnalysis}
         />
       )}
+
+      {section === "warmup" && <WarmupSchedulePanel />}
     </div>
   );
 }

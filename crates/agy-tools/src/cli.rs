@@ -28,7 +28,9 @@ use crate::ui::{
     COLOR_GREEN, COLOR_RED,
 };
 use crate::update::{apply_update, check_update};
-use crate::warmup::run_auto_warmup;
+use crate::warmup::config::{load_warmup_config, save_warmup_config, WarmupConfig, WarmupMode};
+use crate::warmup::schedule::{AccountWarmupStatus, GlobalWarmupState};
+use crate::warmup::{build_warmup_plan, run_auto_warmup_with_options};
 use anyhow::Result;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use std::path::Path;
@@ -232,8 +234,16 @@ pub enum Commands {
         )]
         resume_latest: bool,
     },
-    /// Trigger lightweight 5h quota timer warmup for accounts with auto_warmup enabled
-    Warmup,
+    /// Trigger lightweight 5h quota timer warmup or manage adaptive warmup schedule
+    Warmup {
+        #[arg(
+            long,
+            help = "Respect active schedule and hold windows instead of forcing immediate warmup"
+        )]
+        respect_schedule: bool,
+        #[command(subcommand)]
+        action: Option<WarmupAction>,
+    },
     /// Show quota pool balance, live text/image remaining quota, and burn rate
     #[command(visible_alias = "q")]
     Quota {
@@ -423,6 +433,44 @@ pub enum AuthAction {
     Remove { account: String },
 }
 
+#[derive(clap::Args, Debug)]
+pub struct WarmupConfigArgs {
+    #[arg(long, help = "Strategy mode: immediate | adaptive | scheduled")]
+    mode: Option<String>,
+    #[arg(long, help = "Default work start time in HH:MM")]
+    work_start: Option<String>,
+    #[arg(long, help = "Default work end time in HH:MM")]
+    work_end: Option<String>,
+    #[arg(long, help = "Lead time in minutes before work start (30-270)")]
+    lead_minutes: Option<u16>,
+    #[arg(long, help = "Adaptive lookback window in days (7-90)")]
+    lookback_days: Option<u32>,
+    #[arg(long, help = "Logical day boundary hour (0-8)")]
+    day_boundary_hour: Option<u8>,
+    #[arg(long, help = "Use measured 5h burn duration in adaptive mode: on | off")]
+    measured_burn: Option<String>,
+    #[arg(long, help = "Separate weekday and weekend profiles: on | off")]
+    split_weekend: Option<String>,
+    #[arg(long, help = "Stagger multi-account warmups across 5h window: on | off")]
+    stagger: Option<String>,
+    #[arg(long, help = "Stagger step in minutes (15-180) or 'auto'")]
+    stagger_step: Option<String>,
+    #[arg(long, help = "Pause adaptive warmup after N idle days (0 disables, max 30)")]
+    idle_pause_days: Option<u16>,
+    #[arg(long, help = "Timezone offset: 'local', '+08:00', '-05:00', or minutes")]
+    tz_offset: Option<String>,
+    #[arg(long, help = "Reset warmup configuration to defaults")]
+    reset: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WarmupAction {
+    /// Inspect inferred work-hours profile, hold windows, and per-account warmup schedule
+    Plan,
+    /// View or update adaptive warmup strategy configuration
+    Config(Box<WarmupConfigArgs>),
+}
+
 pub fn run(cli: Cli) -> Result<()> {
     let paths = AppPaths::resolve();
 
@@ -483,8 +531,11 @@ pub fn run(cli: Cli) -> Result<()> {
         } => {
             return run_switch_command(&paths, &account, resume_latest, cli.format);
         }
-        Commands::Warmup => {
-            return run_warmup_command(&paths, cli.format);
+        Commands::Warmup {
+            respect_schedule,
+            action,
+        } => {
+            return run_warmup_command(&paths, respect_schedule, action, cli.format);
         }
         Commands::Quota {
             live: true, target, ..
@@ -1310,7 +1361,7 @@ pub fn run(cli: Cli) -> Result<()> {
         | Commands::Whoami
         | Commands::Update { .. }
         | Commands::Switch { .. }
-        | Commands::Warmup => {}
+        | Commands::Warmup { .. } => {}
     }
 
     Ok(())
@@ -2062,34 +2113,381 @@ fn run_live_quota_command(paths: &AppPaths, target: Option<&str>, fmt: OutputFor
     print_vault_accounts(&filtered, fmt)
 }
 
-fn run_warmup_command(paths: &AppPaths, fmt: OutputFormat) -> Result<()> {
-    let rt = build_runtime()?;
-    let client = build_http_client()?;
-    let events = rt.block_on(run_auto_warmup(&client, paths))?;
-    match fmt {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&events)?),
-        _ => {
-            let style = Style::stdout();
-            if events.is_empty() {
-                println!("{}", style.dim("No auto-warmup triggers needed."));
-            } else {
-                for ev in events {
-                    let line = format!(
-                        "{}  {}  {}",
-                        style.bold(&ev.email),
-                        style.cyan(&ev.model),
-                        style.dim(&ev.message)
+fn parse_hhmm(raw: &str) -> Result<u16> {
+    let trimmed = raw.trim();
+    let (h_str, m_str) = trimmed
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("expected HH:MM format, got '{raw}'"))?;
+    let h: u16 = h_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid hour in '{raw}'"))?;
+    let m: u16 = m_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid minute in '{raw}'"))?;
+    if h >= 24 || m >= 60 {
+        anyhow::bail!("time out of range in '{raw}'");
+    }
+    Ok(h * 60 + m)
+}
+
+fn parse_on_off(raw: &str, flag: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        _ => anyhow::bail!("invalid value '{raw}' for {flag}; expected on|off"),
+    }
+}
+
+fn parse_tz_offset(raw: &str) -> Result<Option<i32>> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("local") || trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    if let Ok(mins) = trimmed.parse::<i32>() {
+        return Ok(Some(mins));
+    }
+    let (sign, rest) = if let Some(r) = trimmed.strip_prefix('+') {
+        (1, r)
+    } else if let Some(r) = trimmed.strip_prefix('-') {
+        (-1, r)
+    } else {
+        anyhow::bail!("invalid timezone offset '{raw}'; expected local, +HH:MM, -HH:MM, or minutes");
+    };
+    let (h_str, m_str) = rest
+        .split_once(':')
+        .unwrap_or((rest, "0"));
+    let h: i32 = h_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid timezone offset '{raw}'"))?;
+    let m: i32 = m_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid timezone offset '{raw}'"))?;
+    if !(0..=14).contains(&h) || !(0..60).contains(&m) {
+        anyhow::bail!("timezone offset out of range: '{raw}'");
+    }
+    Ok(Some(sign * (h * 60 + m)))
+}
+
+fn fmt_wall_min(min: u16) -> String {
+    format!("{:02}:{:02}", (min / 60) % 24, min % 60)
+}
+
+fn fmt_tz_offset(mins: i32) -> String {
+    let sign = if mins >= 0 { '+' } else { '-' };
+    let abs = mins.abs();
+    format!("UTC{sign}{:02}:{:02}", abs / 60, abs % 60)
+}
+
+fn fmt_ts_with_offset(ts: Option<i64>, offset_mins: i32) -> String {
+    let Some(t) = ts else {
+        return "-".to_string();
+    };
+    let Some(tz) = chrono::FixedOffset::east_opt(offset_mins * 60) else {
+        return t.to_string();
+    };
+    chrono::DateTime::from_timestamp(t, 0)
+        .map(|dt| dt.with_timezone(&tz).format("%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| t.to_string())
+}
+
+fn warmup_status_label(status: AccountWarmupStatus) -> &'static str {
+    match status {
+        AccountWarmupStatus::Disabled => "disabled",
+        AccountWarmupStatus::IdlePaused => "idle_paused",
+        AccountWarmupStatus::Holding => "holding",
+        AccountWarmupStatus::Ready => "ready",
+        AccountWarmupStatus::AlreadyRunning => "running",
+        AccountWarmupStatus::WeeklyExhausted => "7d_exhausted",
+        AccountWarmupStatus::Error => "error",
+    }
+}
+
+fn run_warmup_command(
+    paths: &AppPaths,
+    respect_schedule: bool,
+    action: Option<WarmupAction>,
+    fmt: OutputFormat,
+) -> Result<()> {
+    match action {
+        Some(WarmupAction::Plan) => {
+            let (config, plan) = build_warmup_plan(paths)?;
+            match fmt {
+                OutputFormat::Json => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "config": config,
+                            "plan": plan
+                        }))?
                     );
-                    if ev.triggered {
-                        println!("{}", style.ok_line(&line));
+                }
+                OutputFormat::Md => {
+                    println!(
+                        "Mode: `{}` | State: `{:?}` | TZ: `{}` | Lead: `{}m`\n",
+                        config.mode.as_str(),
+                        plan.global_state,
+                        fmt_tz_offset(plan.timezone_offset_minutes),
+                        plan.profile.effective_lead_minutes
+                    );
+                    println!("| Account | Active | Slot | Stagger | Status | Next Warmup | Expected Reset | Reason |");
+                    println!("| --- | :---: | :---: | :---: | --- | --- | --- | --- |");
+                    for a in &plan.accounts {
+                        println!(
+                            "| {} | {} | {} | +{}m | {} | {} | {} | {} |",
+                            a.email,
+                            if a.is_active { "*" } else { "" },
+                            a.slot.map(|s| s.to_string()).unwrap_or_else(|| "-".into()),
+                            a.stagger_offset_minutes,
+                            warmup_status_label(a.status),
+                            fmt_ts_with_offset(a.next_warmup_ts, plan.timezone_offset_minutes),
+                            fmt_ts_with_offset(a.expected_reset_ts, plan.timezone_offset_minutes),
+                            a.reason
+                        );
+                    }
+                }
+                OutputFormat::Table => {
+                    let style = Style::stdout();
+                    let state_str = match plan.global_state {
+                        GlobalWarmupState::Immediate => "immediate",
+                        GlobalWarmupState::Active => "active",
+                        GlobalWarmupState::IdlePaused => "idle_paused",
+                    };
+                    println!(
+                        "{}  mode={}  state={}  tz={}  lead={}m",
+                        style.bold("Warmup Plan"),
+                        style.cyan(config.mode.as_str()),
+                        state_str,
+                        fmt_tz_offset(plan.timezone_offset_minutes),
+                        plan.profile.effective_lead_minutes
+                    );
+                    let wd_str = plan
+                        .profile
+                        .weekday
+                        .as_ref()
+                        .map(|b| {
+                            format!(
+                                "{}-{} ({}d, {:?})",
+                                fmt_wall_min(b.work_start_min),
+                                fmt_wall_min(b.work_end_min),
+                                b.sample_days,
+                                plan.profile.weekday_confidence
+                            )
+                        })
+                        .unwrap_or_else(|| "fallback".to_string());
+                    let we_str = plan
+                        .profile
+                        .weekend
+                        .as_ref()
+                        .map(|b| {
+                            format!(
+                                "{}-{} ({}d, {:?})",
+                                fmt_wall_min(b.work_start_min),
+                                fmt_wall_min(b.work_end_min),
+                                b.sample_days,
+                                plan.profile.weekend_confidence
+                            )
+                        })
+                        .unwrap_or_else(|| "fallback".to_string());
+                    let burn_str = match (
+                        plan.profile.measured_burn_minutes,
+                        plan.profile.clamped_burn_minutes,
+                    ) {
+                        (Some(raw), Some(clamped)) => format!(
+                            "{raw}m -> clamped {clamped}m ({} episodes)",
+                            plan.profile.burn_episodes
+                        ),
+                        _ => format!("default ({} episodes)", plan.profile.burn_episodes),
+                    };
+                    println!(
+                        "  profile: active_days={}  weekday={}  weekend={}  burn={}",
+                        plan.profile.total_active_days, wd_str, we_str, burn_str
+                    );
+                    let mut tbl = Table::new(vec![
+                        Column::left("ACCOUNT"),
+                        Column::left("ACTIVE"),
+                        Column::right("SLOT"),
+                        Column::right("STAGGER"),
+                        Column::left("STATUS"),
+                        Column::left("NEXT WARMUP"),
+                        Column::left("EXPECTED RESET"),
+                        Column::left("REASON"),
+                    ]);
+                    for a in &plan.accounts {
+                        tbl.push_row(vec![
+                            a.alias
+                                .as_deref()
+                                .map(|al| format!("{al} ({})", a.email))
+                                .unwrap_or_else(|| a.email.clone()),
+                            if a.is_active { "yes".into() } else { String::new() },
+                            a.slot.map(|s| format!("#{s}")).unwrap_or_else(|| "-".into()),
+                            format!("+{}m", a.stagger_offset_minutes),
+                            warmup_status_label(a.status).to_string(),
+                            fmt_ts_with_offset(a.next_warmup_ts, plan.timezone_offset_minutes),
+                            fmt_ts_with_offset(a.expected_reset_ts, plan.timezone_offset_minutes),
+                            a.reason.clone(),
+                        ]);
+                    }
+                    println!("{}", tbl.render(&style));
+                }
+            }
+            Ok(())
+        }
+        Some(WarmupAction::Config(args)) => {
+            let WarmupConfigArgs {
+                mode,
+                work_start,
+                work_end,
+                lead_minutes,
+                lookback_days,
+                day_boundary_hour,
+                measured_burn,
+                split_weekend,
+                stagger,
+                stagger_step,
+                idle_pause_days,
+                tz_offset,
+                reset,
+            } = *args;
+            let mut cfg = if reset {
+                WarmupConfig::default()
+            } else {
+                load_warmup_config(paths)
+            };
+            let mut modified = reset;
+            if let Some(m) = mode {
+                cfg.mode = WarmupMode::parse(&m).ok_or_else(|| {
+                    anyhow::anyhow!("invalid mode '{m}'; expected immediate|adaptive|scheduled")
+                })?;
+                modified = true;
+            }
+            if let Some(ws) = work_start {
+                cfg.default_work_start_min = parse_hhmm(&ws)?;
+                modified = true;
+            }
+            if let Some(we) = work_end {
+                cfg.default_work_end_min = parse_hhmm(&we)?;
+                modified = true;
+            }
+            if let Some(lm) = lead_minutes {
+                cfg.lead_minutes = lm;
+                modified = true;
+            }
+            if let Some(ld) = lookback_days {
+                cfg.lookback_days = ld;
+                modified = true;
+            }
+            if let Some(dbh) = day_boundary_hour {
+                cfg.day_boundary_hour = dbh;
+                modified = true;
+            }
+            if let Some(mb) = measured_burn {
+                cfg.adaptive_use_measured_burn = parse_on_off(&mb, "--measured-burn")?;
+                modified = true;
+            }
+            if let Some(sw) = split_weekend {
+                cfg.split_weekday_weekend = parse_on_off(&sw, "--split-weekend")?;
+                modified = true;
+            }
+            if let Some(st) = stagger {
+                cfg.stagger_accounts = parse_on_off(&st, "--stagger")?;
+                modified = true;
+            }
+            if let Some(ss) = stagger_step {
+                let trimmed = ss.trim();
+                cfg.stagger_step_minutes = if trimmed.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    Some(
+                        trimmed
+                            .parse::<u16>()
+                            .map_err(|_| anyhow::anyhow!("invalid --stagger-step '{ss}'"))?,
+                    )
+                };
+                modified = true;
+            }
+            if let Some(ipd) = idle_pause_days {
+                cfg.idle_pause_days = ipd;
+                modified = true;
+            }
+            if let Some(tz) = tz_offset {
+                cfg.timezone_offset_minutes = parse_tz_offset(&tz)?;
+                modified = true;
+            }
+
+            if modified {
+                save_warmup_config(paths, &cfg)?;
+            }
+
+            match fmt {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&cfg)?),
+                _ => {
+                    let style = Style::stdout();
+                    let header = if modified {
+                        "Warmup Config (saved)"
                     } else {
-                        println!("{}", style.err_line(&line));
+                        "Warmup Config"
+                    };
+                    println!("{}", style.bold(header));
+                    println!("  mode:               {}", cfg.mode.as_str());
+                    println!(
+                        "  work_window:        {} - {}",
+                        fmt_wall_min(cfg.default_work_start_min),
+                        fmt_wall_min(cfg.default_work_end_min)
+                    );
+                    println!("  lead_minutes:       {}m", cfg.lead_minutes);
+                    println!("  lookback_days:      {}d", cfg.lookback_days);
+                    println!("  day_boundary_hour:  {:02}:00", cfg.day_boundary_hour);
+                    println!("  measured_burn:      {}", cfg.adaptive_use_measured_burn);
+                    println!("  split_weekend:      {}", cfg.split_weekday_weekend);
+                    println!(
+                        "  stagger:            {} (step: {})",
+                        cfg.stagger_accounts,
+                        cfg.stagger_step_minutes
+                            .map(|s| format!("{s}m"))
+                            .unwrap_or_else(|| "auto".into())
+                    );
+                    println!("  idle_pause_days:    {}d", cfg.idle_pause_days);
+                    println!(
+                        "  timezone_offset:    {}",
+                        cfg.timezone_offset_minutes
+                            .map(fmt_tz_offset)
+                            .unwrap_or_else(|| "local".into())
+                    );
+                }
+            }
+            Ok(())
+        }
+        None => {
+            let rt = build_runtime()?;
+            let client = build_http_client()?;
+            let events =
+                rt.block_on(run_auto_warmup_with_options(&client, paths, respect_schedule))?;
+            match fmt {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&events)?),
+                _ => {
+                    let style = Style::stdout();
+                    if events.is_empty() {
+                        println!("{}", style.dim("No auto-warmup triggers needed."));
+                    } else {
+                        for ev in events {
+                            let line = format!(
+                                "{}  {}  {}",
+                                style.bold(&ev.email),
+                                style.cyan(&ev.model),
+                                style.dim(&ev.message)
+                            );
+                            if ev.triggered {
+                                println!("{}", style.ok_line(&line));
+                            } else {
+                                println!("{}", style.err_line(&line));
+                            }
+                        }
                     }
                 }
             }
+            Ok(())
         }
     }
-    Ok(())
 }
 
 fn print_vault_accounts(accounts: &[AccountPublicView], fmt: OutputFormat) -> Result<()> {

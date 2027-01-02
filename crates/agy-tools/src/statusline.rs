@@ -628,6 +628,7 @@ mod tests {
             pricing_custom: dir.join("agy-stats-pricing.json"),
             pricing_cache: dir.join("agy-stats-pricing-cache.json"),
             accounts_vault: dir.join("agy-tools-accounts.json"),
+            warmup_config: dir.join("agy-tools-warmup.json"),
             active_cache: dir.join("agy-tools-active.json"),
             agy_token_unified: dir.join("antigravity-oauth-token-unified"),
             agy_token_legacy: dir.join("antigravity-oauth-token"),

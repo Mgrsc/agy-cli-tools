@@ -1,9 +1,19 @@
+pub mod config;
+pub mod profile;
+pub mod schedule;
+
 use crate::accounts::{
-    ensure_fresh_token, load_vault, ModelQuotaSnapshot, QuotaGroupSnapshot,
-    StoredAccount,
+    ensure_fresh_token, load_vault, read_current_agy_identity, ModelQuotaSnapshot,
+    QuotaGroupSnapshot, StoredAccount,
 };
 use crate::live_quota::refresh_single_account;
 use crate::paths::AppPaths;
+use crate::warmup::config::{load_warmup_config, WarmupConfig};
+use crate::warmup::profile::analyze_work_profile;
+use crate::warmup::schedule::{
+    compute_warmup_plan, AccountQuotaState, AccountScheduleInput, AccountWarmupStatus,
+    GlobalWarmupState, WarmupPlan,
+};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use reqwest::Client;
@@ -217,7 +227,102 @@ fn select_warmup_targets(account: &StoredAccount) -> Vec<(PoolKind, String)> {
     targets
 }
 
-fn build_warmup_body(model: &str, project_id: Option<&str>, disable_thinking: bool) -> serde_json::Value {
+fn inspect_account_quota_state(account: &StoredAccount) -> AccountQuotaState {
+    let Some(ref quota) = account.quota else {
+        return AccountQuotaState::Ready;
+    };
+    if quota.last_error.is_some() {
+        return AccountQuotaState::Error;
+    }
+    if !select_warmup_targets(account).is_empty() {
+        return AccountQuotaState::Ready;
+    }
+
+    let mut any_weekly_exhausted = false;
+    let mut any_running_5h = false;
+    let mut earliest_reset_ts: Option<i64> = None;
+
+    if !quota.groups.is_empty() {
+        for group in &quota.groups {
+            if classify_group_pool(group).is_none() {
+                continue;
+            }
+            let mut group_weekly_exhausted = false;
+            for b in &group.buckets {
+                let w = b.window.to_lowercase();
+                if w == "7d" && b.remaining_fraction <= EXHAUSTED_THRESHOLD {
+                    group_weekly_exhausted = true;
+                }
+            }
+            if group_weekly_exhausted {
+                any_weekly_exhausted = true;
+                continue;
+            }
+            for b in &group.buckets {
+                if b.window.to_lowercase() == "5h" {
+                    if let Ok(dt) = DateTime::parse_from_rfc3339(b.reset_time.trim()) {
+                        let ts = dt.timestamp();
+                        if !is_unstarted_5h_reset(&b.reset_time, quota.fetched_at)
+                            || b.remaining_fraction < FULL_REMAINING_THRESHOLD
+                        {
+                            any_running_5h = true;
+                            earliest_reset_ts = Some(
+                                earliest_reset_ts.map(|cur| cur.min(ts)).unwrap_or(ts),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if any_running_5h {
+        AccountQuotaState::AlreadyRunning { earliest_reset_ts }
+    } else if any_weekly_exhausted {
+        AccountQuotaState::WeeklyExhausted
+    } else {
+        AccountQuotaState::AlreadyRunning { earliest_reset_ts }
+    }
+}
+
+pub fn build_warmup_plan(paths: &AppPaths) -> Result<(WarmupConfig, WarmupPlan)> {
+    let config = load_warmup_config(paths);
+    let vault = load_vault(paths)?;
+    let active_email = read_current_agy_identity(paths).map(|id| id.email);
+    let now_ts = Utc::now().timestamp();
+    let tz_offset = config.effective_timezone_offset_minutes(now_ts);
+    let profile = analyze_work_profile(&paths.stats_db, &config, now_ts, tz_offset);
+
+    let inputs: Vec<AccountScheduleInput> = vault
+        .accounts
+        .iter()
+        .map(|acc| {
+            let is_active = active_email
+                .as_deref()
+                .map(|e| e.eq_ignore_ascii_case(&acc.email))
+                .unwrap_or(false);
+            AccountScheduleInput {
+                account_id: acc.id.clone(),
+                email: acc.email.clone(),
+                alias: acc.alias.clone(),
+                is_active,
+                auto_warmup: acc.auto_warmup,
+                created_at: acc.created_at,
+                last_used_at: acc.last_used_at,
+                quota_state: inspect_account_quota_state(acc),
+            }
+        })
+        .collect();
+
+    let plan = compute_warmup_plan(&config, &profile, &inputs, now_ts, tz_offset);
+    Ok((config, plan))
+}
+
+fn build_warmup_body(
+    model: &str,
+    project_id: Option<&str>,
+    disable_thinking: bool,
+) -> serde_json::Value {
     let mut gen_cfg = json!({
         "maxOutputTokens": 1
     });
@@ -298,13 +403,50 @@ async fn send_minimal_warmup(
     Err(last_err)
 }
 
-pub async fn run_auto_warmup(client: &Client, paths: &AppPaths) -> Result<Vec<WarmupEvent>> {
+pub async fn run_auto_warmup_with_options(
+    client: &Client,
+    paths: &AppPaths,
+    respect_schedule: bool,
+) -> Result<Vec<WarmupEvent>> {
+    let allowed_ids: Option<HashSet<String>> = if respect_schedule {
+        let (_, plan) = build_warmup_plan(paths)?;
+        if plan.global_state == GlobalWarmupState::IdlePaused {
+            return Ok(Vec::new());
+        }
+        let allowed: HashSet<String> = plan
+            .accounts
+            .into_iter()
+            .filter(|a| {
+                a.auto_warmup
+                    && !matches!(
+                        a.status,
+                        AccountWarmupStatus::Holding
+                            | AccountWarmupStatus::IdlePaused
+                            | AccountWarmupStatus::Disabled
+                    )
+            })
+            .map(|a| a.account_id)
+            .collect();
+        if allowed.is_empty() {
+            return Ok(Vec::new());
+        }
+        Some(allowed)
+    } else {
+        None
+    };
+
     let mut vault = load_vault(paths)?;
     let now = Utc::now().timestamp();
     let eligible_ids: Vec<String> = vault
         .accounts
         .iter()
-        .filter(|a| a.auto_warmup)
+        .filter(|a| {
+            a.auto_warmup
+                && allowed_ids
+                    .as_ref()
+                    .map(|set| set.contains(&a.id))
+                    .unwrap_or(true)
+        })
         .map(|a| a.id.clone())
         .collect();
 
@@ -517,15 +659,13 @@ mod tests {
             groups: vec![
                 QuotaGroupSnapshot {
                     display_name: "Gemini Models".to_string(),
-                    buckets: vec![
-                        QuotaBucketSnapshot {
-                            bucket_id: "gemini-5h".to_string(),
-                            display_name: "5h".to_string(),
-                            window: "5h".to_string(),
-                            remaining_fraction: 1.0,
-                            reset_time: "2026-12-30T15:00:00Z".to_string(),
-                        },
-                    ],
+                    buckets: vec![QuotaBucketSnapshot {
+                        bucket_id: "gemini-5h".to_string(),
+                        display_name: "5h".to_string(),
+                        window: "5h".to_string(),
+                        remaining_fraction: 1.0,
+                        reset_time: "2026-12-30T15:00:00Z".to_string(),
+                    }],
                 },
                 QuotaGroupSnapshot {
                     display_name: "Claude and GPT models".to_string(),
@@ -599,8 +739,18 @@ mod tests {
                 ],
             }],
             models: vec![
-                model("gemini-4-carbon-high", "gemini-pro", 1.0, "2027-01-02T08:57:19Z"),
-                model("gemini-3.5-flash-lite", "gemini-flash", 1.0, "2027-01-02T08:57:19Z"),
+                model(
+                    "gemini-4-carbon-high",
+                    "gemini-pro",
+                    1.0,
+                    "2027-01-02T08:57:19Z",
+                ),
+                model(
+                    "gemini-3.5-flash-lite",
+                    "gemini-flash",
+                    1.0,
+                    "2027-01-02T08:57:19Z",
+                ),
             ],
             image_models: Vec::new(),
             last_error: None,

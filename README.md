@@ -67,7 +67,7 @@ ctx ▰▰▱▱▱▱ 27% (286k/1M · C 98%)
 
 - **Low-latency status line (`agy-statusline`):** TrueColor multi-row layout with agent state (`● READY`, `◆ THINK`, `⚙ WORK`, `▸ TOOL`, `! CONFIRM`), compact model pill, execution mode, workspace and Git status, active account badge (`@alias`), image quota, adaptive context bar with cache hit rate, 5h/7d quota countdowns, and a live tool/subagent activity line.
 - **Multi-account vault & switcher (`agt auth` / `agt sw`):** Import the active `agy` account or add accounts via Google OAuth, assign aliases, switch credentials in one command, and optionally resume the latest workspace session (`-c`).
-- **Live quota monitor & auto-warmup (`agt q -l` / `agt warmup`):** Track real-time 5h/7d text pools and image generation quotas across all saved accounts, with optional lightweight 5h-window auto-warmup.
+- **Live quota monitor & adaptive auto-warmup (`agt q -l` / `agt warmup`):** Track real-time 5h/7d text pools and image generation quotas across all saved accounts, with configurable `adaptive` (learns weekday/weekend work hours and 5h burn duration from `agy-stats.db` with phase-lock hold windows, multi-account staggering, and idle pause), `scheduled`, or `immediate` 5h-window auto-warmup.
 - **SQLite cost & usage analytics (`agt sum`, `sessions`, `requests`, `tools`):** Incrementally index `transcript.jsonl`, `conversation_summaries.db`, and local telemetry snapshots into an independent SQLite WAL database (`table`, `json`, or `md` output).
 - **Token consumption advisor (Web `#/advisor` & session-tree view):** Zero-token Rust preprocessing compresses SQLite usage, cache cold misses, high-water tails, idle MCP tool declarations, repeated file reads, and config footprints into a redacted `<= 10 KB` (`<= 12 KB` per session tree) JSON digest with no raw conversation text or secrets. Provides 7 deterministic findings, one-click idle MCP disable, auto-compact deep-link, and optional explicit-authorization one-shot read-only `agy -p` AI review (selectable model with `XHigh`/`Max` blocked, `--mode plan --sandbox --settings '{"mcpServers":{}}'`, and local report history).
 - **Evidence-based auto-compact advisor (Web `AgyConfig`):** Simulates `quota_saver`, `balanced`, and `continuity` thresholds against historical context curves, quota knee, and quality knee, with small-window model warnings and optional background auto-tuning.
@@ -126,9 +126,11 @@ agt who
 agt sw <idx|alias|email>
 agt sw <target> -c
 
-# Quota, analytics, pricing, shell env & self-update
+# Quota, adaptive warmup, analytics, pricing, shell env & self-update
 agt q -l
 agt warmup
+agt warmup plan
+agt warmup config --mode adaptive --stagger on
 agt sum --range 7d --format json
 agt sessions --range 30d --include-subagents --sort cost
 agt pricing sync

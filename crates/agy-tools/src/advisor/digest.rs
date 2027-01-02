@@ -1716,6 +1716,7 @@ mod tests {
             pricing_custom: dir.join("pricing.json"),
             pricing_cache: dir.join("pricing_cache.json"),
             accounts_vault: dir.join("vault.json"),
+            warmup_config: dir.join("warmup.json"),
             active_cache: dir.join("active.json"),
             agy_token_unified: dir.join("token_unified"),
             agy_token_legacy: dir.join("token_legacy"),

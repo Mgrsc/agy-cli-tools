@@ -355,6 +355,89 @@ export interface WarmupEvent {
   message: string;
 }
 
+export type WarmupMode = "immediate" | "adaptive" | "scheduled";
+export type ProfileConfidence = "high" | "medium" | "low" | "fallback";
+export type GlobalWarmupState = "immediate" | "active" | "idle_paused";
+export type AccountWarmupStatus =
+  | "disabled"
+  | "idle_paused"
+  | "holding"
+  | "ready"
+  | "already_running"
+  | "weekly_exhausted"
+  | "error";
+
+export interface WarmupConfig {
+  version: number;
+  mode: WarmupMode;
+  lookback_days: number;
+  day_boundary_hour: number;
+  default_work_start_min: number;
+  default_work_end_min: number;
+  lead_minutes: number;
+  adaptive_use_measured_burn: boolean;
+  split_weekday_weekend: boolean;
+  stagger_accounts: boolean;
+  stagger_step_minutes: number | null;
+  idle_pause_days: number;
+  timezone_offset_minutes: number | null;
+}
+
+export interface DayBucketStats {
+  sample_days: number;
+  work_start_min: number;
+  work_end_min: number;
+}
+
+export interface WorkProfile {
+  lookback_days: number;
+  total_active_days: number;
+  weekday: DayBucketStats | null;
+  weekend: DayBucketStats | null;
+  all_days: DayBucketStats | null;
+  weekday_confidence: ProfileConfidence;
+  weekend_confidence: ProfileConfidence;
+  measured_burn_minutes: number | null;
+  clamped_burn_minutes: number | null;
+  burn_episodes: number;
+  effective_lead_minutes: number;
+  last_activity_ts: number | null;
+  idle_days: number | null;
+  hourly_requests: number[];
+}
+
+export interface AccountWarmupPlan {
+  account_id: string;
+  email: string;
+  alias: string | null;
+  is_active: boolean;
+  auto_warmup: boolean;
+  slot: number | null;
+  stagger_offset_minutes: number;
+  status: AccountWarmupStatus;
+  next_warmup_ts: number | null;
+  expected_reset_ts: number | null;
+  hold_start_ts: number | null;
+  hold_until_ts: number | null;
+  work_start_min: number;
+  work_end_min: number;
+  reason: string;
+}
+
+export interface WarmupPlan {
+  evaluated_at: number;
+  mode: WarmupMode;
+  timezone_offset_minutes: number;
+  global_state: GlobalWarmupState;
+  profile: WorkProfile;
+  accounts: AccountWarmupPlan[];
+}
+
+export interface WarmupConfigResponse {
+  config: WarmupConfig;
+  plan: WarmupPlan;
+}
+
 function buildQuery(params: Record<string, string | number | boolean | undefined | null>): string {
   const sp = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
@@ -740,9 +823,22 @@ export const api = {
     fetchJson<{ ok: boolean }>(`/api/vault/accounts/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
-  vaultWarmup: () =>
+  vaultWarmup: (respectSchedule?: boolean) =>
     fetchJson<{ ok: boolean; events: WarmupEvent[] }>("/api/vault/warmup", {
       method: "POST",
+      ...(respectSchedule !== undefined
+        ? {
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ respect_schedule: respectSchedule }),
+          }
+        : {}),
+    }),
+  vaultWarmupConfig: () => fetchJson<WarmupConfigResponse>("/api/vault/warmup/config"),
+  saveVaultWarmupConfig: (config: WarmupConfig) =>
+    fetchJson<WarmupConfigResponse>("/api/vault/warmup/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(config),
     }),
   statuslineConfig: () => fetchJson<StatuslineConfigResponse>("/api/statusline/config"),
   saveStatuslineConfig: (config: StatuslineConfig, agyEnabled?: boolean | null) =>

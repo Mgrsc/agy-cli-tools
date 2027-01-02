@@ -13,15 +13,28 @@ import {
   LogIn,
   MoreHorizontal,
   RefreshCw,
+  SlidersHorizontal,
   Table2,
   Trash2,
   X,
 } from "lucide-react";
-import { VaultAccount, VaultOverviewResponse, api, fmtRelativeTs } from "../api";
+import {
+  AccountWarmupPlan,
+  VaultAccount,
+  VaultOverviewResponse,
+  WarmupConfigResponse,
+  api,
+  fmtRelativeTs,
+} from "../api";
 import { copyText } from "../lib/clipboard";
 import { pushToast } from "../lib/toast";
 import { ImportAccountModal, OAuthAccountModal } from "../components/quota/AccountModals";
 import { QuotaAnalyticsSection } from "../components/quota/QuotaAnalyticsSection";
+import {
+  WarmupSchedulePanel,
+  warmupModeLabel,
+  warmupStatusBadge,
+} from "../components/quota/WarmupSchedulePanel";
 import {
   ImageQuotaRows,
   PoolQuotaRows,
@@ -91,7 +104,7 @@ function WarmupSwitch({
       aria-checked={checked}
       disabled={disabled}
       onClick={onToggle}
-      title={checked ? "自动预热已开启：每 15 分钟点亮满额 5h 窗口（点击关闭）" : "自动预热已关闭（点击开启）"}
+      title={checked ? "自动预热已开启：按预热策略检查并点亮满额 5h 窗口（点击关闭）" : "自动预热已关闭（点击开启）"}
       className="inline-flex items-center gap-1.5 text-[11px] text-zinc-500 transition hover:text-zinc-900 disabled:opacity-50 dark:text-zinc-400 dark:hover:text-zinc-100"
     >
       <span
@@ -205,6 +218,30 @@ export function AccountsQuotaView({
   const rowMenuRef = useRef<HTMLDivElement | null>(null);
   const [expandedModels, setExpandedModels] = useState<Record<string, boolean>>({});
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [warmupData, setWarmupData] = useState<WarmupConfigResponse | null>(null);
+  const [showWarmupPanel, setShowWarmupPanel] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .vaultWarmupConfig()
+      .then((res) => {
+        if (active) setWarmupData(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [vault]);
+
+  const warmupPlanByAccount = useMemo(() => {
+    const map = new Map<string, AccountWarmupPlan>();
+    if (!warmupData) return map;
+    for (const item of warmupData.plan.accounts) {
+      map.set(item.account_id, item);
+    }
+    return map;
+  }, [warmupData]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), COUNTDOWN_TICK_MS);
@@ -637,12 +674,24 @@ export function AccountsQuotaView({
                 <button
                   onClick={handleTriggerWarmup}
                   disabled={warmingUp}
-                  title="立即检查已开启自动预热的账号并点亮满额 5h 窗口（使用最轻量低档模型）"
+                  title="强制立即检查已开启自动预热的账号并点亮满额 5h 窗口（绕过锁窗）"
                   className="inline-flex h-8 items-center gap-1 border-l border-zinc-200 bg-zinc-50 px-2.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-100 disabled:opacity-50 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-200 dark:hover:bg-white/[0.08]"
                 >
                   {warmingUp ? "预热中…" : "立即执行"}
                 </button>
               )}
+              <button
+                onClick={() => setShowWarmupPanel((v) => !v)}
+                title="配置预热策略与查看作息排期"
+                className={`inline-flex h-8 items-center gap-1 border-l border-zinc-200 px-2.5 text-xs font-medium transition dark:border-white/10 ${
+                  showWarmupPanel
+                    ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300"
+                    : "bg-white text-zinc-600 hover:bg-zinc-50 dark:bg-[#141519] dark:text-zinc-300 dark:hover:bg-white/[0.06]"
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                {warmupData ? warmupModeLabel(warmupData.config.mode) : "预热策略"}
+              </button>
             </div>
           )}
 
@@ -666,6 +715,10 @@ export function AccountsQuotaView({
           </button>
         </div>
       </div>
+
+      {showWarmupPanel && (
+        <WarmupSchedulePanel externalData={warmupData} onUpdated={setWarmupData} />
+      )}
 
       {sortedAccounts.length === 0 ? (
         <div className="card flex flex-col items-center justify-center px-6 py-14 text-center">
@@ -784,7 +837,7 @@ export function AccountsQuotaView({
                               </span>
                             </div>
 
-                            <div className="flex items-center gap-2.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                            <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
                               <span className="font-mono">{fmtRelativeTs(q?.fetched_at)}</span>
                               <WarmupSwitch
                                 checked={acc.auto_warmup}
@@ -792,6 +845,19 @@ export function AccountsQuotaView({
                                 compact
                                 onToggle={() => handleToggleWarmup(acc)}
                               />
+                              {acc.auto_warmup && warmupData && (() => {
+                                const wp = warmupPlanByAccount.get(acc.id);
+                                if (!wp) return null;
+                                const badge = warmupStatusBadge(wp, warmupData.plan.timezone_offset_minutes);
+                                return (
+                                  <span
+                                    title={badge.title}
+                                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none ${badge.cls}`}
+                                  >
+                                    {badge.label}
+                                  </span>
+                                );
+                              })()}
                             </div>
 
                             {q?.last_error && (
@@ -956,13 +1022,26 @@ export function AccountsQuotaView({
                           {q?.subscription_tier || "—"}
                         </span>
                       </div>
-                      <div className="flex items-center gap-3 text-[11px] text-zinc-500 dark:text-zinc-400">
+                      <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-zinc-500 dark:text-zinc-400">
                         <span className="font-mono">{fmtRelativeTs(q?.fetched_at)}</span>
                         <WarmupSwitch
                           checked={acc.auto_warmup}
                           disabled={togglingWarmupId === acc.id}
                           onToggle={() => handleToggleWarmup(acc)}
                         />
+                        {acc.auto_warmup && warmupData && (() => {
+                          const wp = warmupPlanByAccount.get(acc.id);
+                          if (!wp) return null;
+                          const badge = warmupStatusBadge(wp, warmupData.plan.timezone_offset_minutes);
+                          return (
+                            <span
+                              title={badge.title}
+                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none ${badge.cls}`}
+                            >
+                              {badge.label}
+                            </span>
+                          );
+                        })()}
                       </div>
                     </div>
 
