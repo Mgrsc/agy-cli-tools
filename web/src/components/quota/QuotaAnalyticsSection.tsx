@@ -795,61 +795,63 @@ export function QuotaAnalyticsSection({ vault, nowMs }: QuotaAnalyticsSectionPro
             </div>
           </div>
 
-          <div className="max-h-[360px] flex-1 overflow-y-auto px-4 py-3">
-            {filteredSchedule.length === 0 ? (
-              <div className="py-10 text-center text-xs text-zinc-400">
-                暂无倒计时中的重置窗口
-              </div>
-            ) : (
-              <ol className="relative space-y-2.5 border-l border-zinc-200/80 pl-4 dark:border-white/[0.08]">
-                {filteredSchedule.map((item) => {
-                  const tone = quotaTone(item.remainingPct);
-                  const isRecovering = item.remainingPct <= 15;
-                  return (
-                    <li key={item.key} className="relative">
-                      <span
-                        className={`absolute -left-[21px] top-2 h-2.5 w-2.5 rounded-full ring-4 ring-white dark:ring-[#141519] ${
-                          isRecovering ? "bg-rose-500" : tone.bar
-                        }`}
-                      />
-                      <div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-200/70 bg-zinc-50/60 px-3 py-2 text-xs dark:border-white/[0.06] dark:bg-white/[0.02]">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span className="truncate font-medium text-zinc-800 dark:text-zinc-200">
-                              {item.shortAccount}
-                            </span>
-                            {item.isActive && (
-                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
-                            )}
-                            <span className="rounded bg-zinc-200/70 px-1.5 py-0.5 font-mono text-[10px] text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-300">
-                              {item.poolLabel} {item.windowTag}
-                            </span>
-                          </div>
-                          <div className="mt-1 flex items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
-                            <span className={`font-mono font-medium ${tone.text}`}>
-                              剩 {formatQuotaPct(item.remainingPct)}
-                            </span>
-                            <span>·</span>
-                            <span className="font-mono">
-                              {fmtShortDateTime(Math.floor(item.resetMs / 1000))}
-                            </span>
-                            {isRecovering && (
-                              <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
-                                满血恢复
+          {filteredSchedule.length === 0 ? (
+            <div className="flex flex-1 items-center justify-center px-4 py-10 text-center text-xs text-zinc-400">
+              暂无倒计时中的重置窗口
+            </div>
+          ) : (
+            <div className="relative flex-1 xl:min-h-[360px]">
+              <div className="max-h-[360px] overflow-y-auto px-4 py-3 [scrollbar-width:thin] xl:absolute xl:inset-0 xl:max-h-none">
+                <ol className="relative space-y-2.5 border-l border-zinc-200/80 pl-4 dark:border-white/[0.08]">
+                  {filteredSchedule.map((item) => {
+                    const tone = quotaTone(item.remainingPct);
+                    const isRecovering = item.remainingPct <= 15;
+                    return (
+                      <li key={item.key} className="relative">
+                        <span
+                          className={`absolute -left-[21px] top-2 h-2.5 w-2.5 rounded-full ring-4 ring-white dark:ring-[#141519] ${
+                            isRecovering ? "bg-rose-500" : tone.bar
+                          }`}
+                        />
+                        <div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-200/70 bg-zinc-50/60 px-3 py-2 text-xs dark:border-white/[0.06] dark:bg-white/[0.02]">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span className="truncate font-medium text-zinc-800 dark:text-zinc-200">
+                                {item.shortAccount}
                               </span>
-                            )}
+                              {item.isActive && (
+                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+                              )}
+                              <span className="rounded bg-zinc-200/70 px-1.5 py-0.5 font-mono text-[10px] text-zinc-700 dark:bg-white/[0.08] dark:text-zinc-300">
+                                {item.poolLabel} {item.windowTag}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                              <span className={`font-mono font-medium ${tone.text}`}>
+                                剩 {formatQuotaPct(item.remainingPct)}
+                              </span>
+                              <span>·</span>
+                              <span className="font-mono">
+                                {fmtShortDateTime(Math.floor(item.resetMs / 1000))}
+                              </span>
+                              {isRecovering && (
+                                <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                                  满血恢复
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <div className="shrink-0 text-right font-mono text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                            {formatResetShort(item.resetTime, nowMs)}
                           </div>
                         </div>
-                        <div className="shrink-0 text-right font-mono text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                          {formatResetShort(item.resetTime, nowMs)}
-                        </div>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ol>
-            )}
-          </div>
+                      </li>
+                    );
+                  })}
+                </ol>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
