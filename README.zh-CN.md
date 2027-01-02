@@ -65,8 +65,8 @@ ctx ▰▰▱▱▱▱ 27% (286k/1M · C 98%)
 
 ## 核心特性
 
-- **低延迟状态栏（`agy-statusline`）：** 支持 TrueColor 多行排版，展示 Agent 状态（`● READY`、`◆ THINK`、`⚙ WORK`、`▸ TOOL`、`! CONFIRM`）、紧凑模型胶囊、执行模式、工作区与 Git 状态、当前账号徽标（`@alias`）、图片配额、带缓存命中率的自适应上下文进度条、5h/7d 配额倒计时及实时工具/子代理活动行。
-- **多账号库与一键切换（`agt auth` / `agt sw`）：** 导入当前已登录 `agy` 账号或通过 Google OAuth 新增账号，支持别名管理、一键切换凭据以及 `-c` 自动续聊当前工作区最近会话。
+- **低延迟状态栏（`agy-statusline`）：** 支持 TrueColor 多行排版，展示 Agent 状态（`● READY`、`◆ THINK`、`⚙ WORK`、`▸ TOOL`、`! CONFIRM`）、紧凑模型胶囊、执行模式、工作区与 Git 状态、当前账号徽标（`@user`）、图片配额、带缓存命中率的自适应上下文进度条、5h/7d 配额倒计时及实时工具/子代理活动行。
+- **多账号库与一键切换（`agt auth` / `agt sw`）：** 导入当前已登录 `agy` 账号或通过 Google OAuth 新增账号，支持一键切换凭据以及 `-c` 自动续聊当前工作区最近会话。
 - **实时配额监控与自适应预热（`agt q -l` / `agt warmup`）：** 跨账号查询 5h/7d 文本配额池与图片生成剩余额度，支持 `adaptive`（基于 `agy-stats.db` 自动学习工作日/周末作息与 5h 燃烧耗时，配合静默锁窗、多账号错峰与闲置休眠）、`scheduled`（定时作息）与 `immediate`（24/7 立即）三种预热策略，并可在 CLI 与 Web 控制台自定义配置。
 - **SQLite 用量与成本分析（`agt sum`、`sessions`、`requests`、`tools`）：** 增量索引 `transcript.jsonl`、`conversation_summaries.db` 与本地遥测日志至独立 SQLite WAL 数据库，支持 `table` / `json` / `md` 输出。
 - **Token 消耗诊断与优化顾问（Web `#/advisor` 与单会话树视图）：** 先由 Rust 零 Token 预处理 SQLite 记录、缓存冷启浪费、高水位拖尾、闲置 MCP 工具声明、高频重复读文件与配置体积，压缩为 `<= 10 KB`（单会话树 `<= 12 KB`）脱敏摘要包（不含任何对话原文与密钥）；即时给出 7 类确定性诊断、一键禁用闲置 MCP 与自动压缩配置直达，并支持显式授权调用一次性只读 `agy -p` 深度审查（可选模型且强制拦截 `XHigh`/`Max`，附加 `--mode plan --sandbox --settings '{"mcpServers":{}}'`，本地缓存历史报告）。
@@ -120,10 +120,9 @@ agy-statusline < ~/.gemini/antigravity-cli/last_statusline.json
 agt auth import
 agt auth login
 agt auth ls
-agt auth alias <account> <name>
 agt auth warmup <account> on
 agt who
-agt sw <idx|alias|email>
+agt sw <idx|email>
 agt sw <target> -c
 
 # 配额、自适应预热、成本分析、定价、Shell 环境变量与自更新
@@ -190,7 +189,7 @@ agt svc uninstall
 | `show_cache_hit` | `true` | 在上下文详情中显示提示词缓存命中率 |
 | `show_quota_reset` | `true` | 在配额条目上显示紧凑重置倒计时 |
 | `show_git_ahead_behind` | `true` | 显示 `↑N` / `↓N` 领先/落后分支提交数 |
-| `show_account_badge` | `true` | 从 `agy-tools` 本地缓存读取并显示当前账号 `@alias` |
+| `show_account_badge` | `true` | 从 `agy-tools` 本地缓存读取并显示当前账号邮箱前缀（`@user`） |
 | `show_image_quota` | `true` | 显示图片生成剩余配额百分比 |
 | `show_server_badge` | `true` | `agy-tools serve` 运行时显示 `● :port` OSC 8 链接 |
 | `show_default_mode` | `false` | 模式为 `default` 时依然显示模式标签 |

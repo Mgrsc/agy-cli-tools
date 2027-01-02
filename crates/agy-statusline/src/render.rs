@@ -19,8 +19,6 @@ struct ActiveToolsCache {
     #[serde(default)]
     email: String,
     #[serde(default)]
-    alias: Option<String>,
-    #[serde(default)]
     image_remaining_pct: Option<f64>,
 }
 
@@ -764,17 +762,8 @@ fn build_chips(
         if let Some(cache) = load_active_tools_cache() {
             if cfg.show_account_badge {
                 let prefix = cache.email.split('@').next().unwrap_or("").trim();
-                let label = (!prefix.is_empty())
-                    .then(|| format!("@{}", truncate_plain(prefix, 12)))
-                    .or_else(|| {
-                        cache
-                            .alias
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| format!("@{}", truncate_plain(s, 12)))
-                    });
-                if let Some(tag) = label {
+                if !prefix.is_empty() {
+                    let tag = format!("@{}", truncate_plain(prefix, 12));
                     set.account = theme.fg(&tag, Role::Muted, false);
                 }
             }

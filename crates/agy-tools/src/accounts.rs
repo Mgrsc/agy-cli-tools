@@ -97,8 +97,6 @@ pub struct StoredAccount {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
-    pub alias: Option<String>,
-    #[serde(default)]
     pub auto_warmup: bool,
     pub created_at: i64,
     #[serde(default)]
@@ -128,7 +126,6 @@ pub struct AccountPublicView {
     pub id: String,
     pub email: String,
     pub name: Option<String>,
-    pub alias: Option<String>,
     pub auto_warmup: bool,
     pub is_active: bool,
     pub created_at: i64,
@@ -140,7 +137,6 @@ pub struct AccountPublicView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveStatuslineCache {
     pub email: String,
-    pub alias: Option<String>,
     pub tier: Option<String>,
     pub image_remaining_pct: Option<f64>,
     pub image_reset_time: Option<String>,
@@ -302,12 +298,6 @@ pub fn read_current_agy_identity(paths: &AppPaths) -> Option<CurrentAgyIdentity>
     })
 }
 
-pub fn normalize_alias(alias: Option<String>) -> Option<String> {
-    alias
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 fn make_account_id(email: &str) -> String {
     use sha2::{Digest, Sha256};
     let normalized = email.trim().to_lowercase();
@@ -320,10 +310,7 @@ fn make_account_id(email: &str) -> String {
     format!("{slug}-{suffix}")
 }
 
-pub fn import_current_agy_account(
-    paths: &AppPaths,
-    alias: Option<String>,
-) -> Result<StoredAccount> {
+pub fn import_current_agy_account(paths: &AppPaths) -> Result<StoredAccount> {
     let (token_file, _) = read_agy_token_file(paths)?;
     let email = token_file
         .id_token_email
@@ -339,14 +326,12 @@ pub fn import_current_agy_account(
 
     let expiry_ts = parse_expiry_ts(&token_file.token.expiry);
     let now = Utc::now().timestamp();
-    let alias = normalize_alias(alias);
 
     let mut vault = load_vault(paths)?;
     let account = upsert_account_in_vault(
         &mut vault,
         email,
         None,
-        alias,
         AccountToken {
             access_token: token_file.token.access_token,
             refresh_token: token_file.token.refresh_token,
@@ -361,19 +346,13 @@ pub fn import_current_agy_account(
     Ok(account)
 }
 
-pub fn upsert_oauth_account(
-    paths: &AppPaths,
-    login: OAuthLoginResult,
-    alias: Option<String>,
-) -> Result<StoredAccount> {
+pub fn upsert_oauth_account(paths: &AppPaths, login: OAuthLoginResult) -> Result<StoredAccount> {
     let now = Utc::now().timestamp();
-    let alias = normalize_alias(alias);
     let mut vault = load_vault(paths)?;
     let account = upsert_account_in_vault(
         &mut vault,
         login.email,
         login.name,
-        alias,
         AccountToken {
             access_token: login.access_token,
             refresh_token: login.refresh_token,
@@ -392,7 +371,6 @@ fn upsert_account_in_vault(
     vault: &mut AccountsVault,
     email: String,
     name: Option<String>,
-    alias: Option<String>,
     token: AccountToken,
     now: i64,
 ) -> StoredAccount {
@@ -406,9 +384,6 @@ fn upsert_account_in_vault(
         if name.is_some() {
             existing.name = name;
         }
-        if alias.is_some() {
-            existing.alias = alias;
-        }
         existing.last_used_at = Some(now);
         return existing.clone();
     }
@@ -417,7 +392,6 @@ fn upsert_account_in_vault(
         id: make_account_id(&normalized),
         email: normalized,
         name,
-        alias,
         auto_warmup: false,
         created_at: now,
         last_used_at: Some(now),
@@ -431,14 +405,10 @@ fn upsert_account_in_vault(
 pub fn update_account_settings(
     paths: &AppPaths,
     query: &str,
-    alias: Option<Option<String>>,
     auto_warmup: Option<bool>,
 ) -> Result<StoredAccount> {
     let mut vault = load_vault(paths)?;
     let idx = resolve_account_index(&vault, query)?;
-    if let Some(new_alias) = alias {
-        vault.accounts[idx].alias = normalize_alias(new_alias);
-    }
     if let Some(warmup) = auto_warmup {
         vault.accounts[idx].auto_warmup = warmup;
     }
@@ -479,26 +449,11 @@ pub fn resolve_account_index(vault: &AccountsVault, query: &str) -> Result<usize
         return Ok(idx);
     }
 
-    if let Some(idx) = vault.accounts.iter().position(|a| {
-        a.alias
-            .as_deref()
-            .map(|al| al.eq_ignore_ascii_case(&q_lower))
-            .unwrap_or(false)
-    }) {
-        return Ok(idx);
-    }
-
     let prefix_matches: Vec<usize> = vault
         .accounts
         .iter()
         .enumerate()
-        .filter(|(_, a)| {
-            a.email.to_lowercase().starts_with(&q_lower)
-                || a.alias
-                    .as_deref()
-                    .map(|al| al.to_lowercase().starts_with(&q_lower))
-                    .unwrap_or(false)
-        })
+        .filter(|(_, a)| a.email.to_lowercase().starts_with(&q_lower))
         .map(|(i, _)| i)
         .collect();
 
@@ -948,7 +903,6 @@ pub fn list_public_accounts(paths: &AppPaths) -> Result<Vec<AccountPublicView>> 
                 id: acc.id,
                 email: acc.email,
                 name: acc.name,
-                alias: acc.alias,
                 auto_warmup: acc.auto_warmup,
                 is_active,
                 created_at: acc.created_at,
@@ -969,7 +923,7 @@ pub fn sync_active_cache(paths: &AppPaths, vault: &AccountsVault) {
         .iter()
         .find(|a| a.email.eq_ignore_ascii_case(&identity.email));
 
-    let (alias, tier, image_pct, image_reset, image_model) = match matched {
+    let (tier, image_pct, image_reset, image_model) = match matched {
         Some(acc) => {
             let tier = acc.quota.as_ref().map(|q| q.subscription_tier.clone());
             let best_img = acc.quota.as_ref().and_then(|q| {
@@ -978,7 +932,6 @@ pub fn sync_active_cache(paths: &AppPaths, vault: &AccountsVault) {
                     .min_by(|a, b| a.remaining_fraction.total_cmp(&b.remaining_fraction))
             });
             (
-                acc.alias.clone(),
                 tier,
                 best_img.map(|m| (m.remaining_fraction * 100.0).clamp(0.0, 100.0)),
                 best_img
@@ -987,12 +940,11 @@ pub fn sync_active_cache(paths: &AppPaths, vault: &AccountsVault) {
                 best_img.map(|m| m.display_name.clone()),
             )
         }
-        None => (None, None, None, None, None),
+        None => (None, None, None, None),
     };
 
     let cache = ActiveStatuslineCache {
         email: identity.email,
-        alias,
         tier,
         image_remaining_pct: image_pct,
         image_reset_time: image_reset,
@@ -1064,7 +1016,6 @@ mod tests {
                     id: "alice-example-com".to_string(),
                     email: "alice@example.com".to_string(),
                     name: Some("Alice".to_string()),
-                    alias: Some("work".to_string()),
                     auto_warmup: false,
                     created_at: 100,
                     last_used_at: None,
@@ -1081,7 +1032,6 @@ mod tests {
                     id: "bob-example-com".to_string(),
                     email: "bob@example.com".to_string(),
                     name: Some("Bob".to_string()),
-                    alias: Some("pro1".to_string()),
                     auto_warmup: true,
                     created_at: 200,
                     last_used_at: None,
@@ -1099,13 +1049,40 @@ mod tests {
     }
 
     #[test]
-    fn resolve_account_by_index_alias_and_prefix() {
+    fn resolve_account_by_index_email_and_prefix() {
         let vault = sample_vault();
         assert_eq!(resolve_account_index(&vault, "1").unwrap(), 0);
         assert_eq!(resolve_account_index(&vault, "2").unwrap(), 1);
-        assert_eq!(resolve_account_index(&vault, "PRO1").unwrap(), 1);
+        assert_eq!(resolve_account_index(&vault, "BOB@EXAMPLE.COM").unwrap(), 1);
         assert_eq!(resolve_account_index(&vault, "ali").unwrap(), 0);
         assert!(resolve_account_index(&vault, "missing").is_err());
+    }
+
+    #[test]
+    fn vault_deserialization_ignores_legacy_alias_field() {
+        let raw = r#"{
+            "version": 1,
+            "accounts": [{
+                "id": "alice-example-com",
+                "email": "alice@example.com",
+                "name": "Alice",
+                "alias": "main",
+                "auto_warmup": true,
+                "created_at": 100,
+                "last_used_at": null,
+                "token": {
+                    "access_token": "a",
+                    "refresh_token": "r1",
+                    "expiry_ts": 9999999999,
+                    "id_token": null,
+                    "token_type": "Bearer"
+                },
+                "quota": null
+            }]
+        }"#;
+        let vault: AccountsVault = serde_json::from_str(raw).unwrap();
+        assert_eq!(vault.accounts.len(), 1);
+        assert_eq!(vault.accounts[0].email, "alice@example.com");
     }
 
     #[test]
@@ -1139,9 +1116,8 @@ mod tests {
         write_agy_token_files(&paths, &acc).unwrap();
         assert!(agy_token_session_path(&paths.agy_token_unified).exists());
 
-        let imported = import_current_agy_account(&paths, Some("main".to_string())).unwrap();
+        let imported = import_current_agy_account(&paths).unwrap();
         assert_eq!(imported.email, "alice@example.com");
-        assert_eq!(imported.alias.as_deref(), Some("main"));
         assert_eq!(imported.token.refresh_token, "r1");
 
         let ident = read_current_agy_identity(&paths).unwrap();

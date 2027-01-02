@@ -559,12 +559,6 @@ pub fn render_vault_accounts(accounts: &[AccountPublicView], style: &Style) -> S
         );
     }
 
-    let alias_width = accounts
-        .iter()
-        .map(|a| display_width(a.alias.as_deref().unwrap_or("-")))
-        .max()
-        .unwrap_or(1)
-        .clamp(4, 14);
     let email_width = accounts
         .iter()
         .map(|a| display_width(&a.email))
@@ -594,16 +588,6 @@ pub fn render_vault_accounts(accounts: &[AccountPublicView], style: &Style) -> S
             style.dim(&index_str)
         };
 
-        let alias_raw = account.alias.as_deref().unwrap_or("-");
-        let alias_trunc = truncate_width(alias_raw, alias_width);
-        let alias_styled = if alias_raw == "-" {
-            style.dim(&pad_right(&alias_trunc, alias_width))
-        } else if account.is_active {
-            style.fg_bold(&pad_right(&alias_trunc, alias_width), COLOR_CYAN)
-        } else {
-            style.cyan(&pad_right(&alias_trunc, alias_width))
-        };
-
         let email_trunc = truncate_width(&account.email, email_width);
         let email_styled = if account.is_active {
             style.bold(&pad_right(&email_trunc, email_width))
@@ -620,7 +604,7 @@ pub fn render_vault_accounts(accounts: &[AccountPublicView], style: &Style) -> S
         let warmup_styled = style.warmup_badge(account.auto_warmup);
 
         out.push(format!(
-            "{marker} {}  {alias_styled}  {email_styled}  {tier_styled}  {warmup_styled}",
+            "{marker} {}  {email_styled}  {tier_styled}  {warmup_styled}",
             pad_right(&index_styled, 2),
         ));
 
@@ -911,7 +895,6 @@ mod tests {
             id: "acc-1".to_string(),
             email: "alice@example.com".to_string(),
             name: None,
-            alias: Some("main".to_string()),
             auto_warmup: true,
             is_active: true,
             created_at: 0,

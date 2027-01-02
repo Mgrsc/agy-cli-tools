@@ -65,8 +65,8 @@ ctx ▰▰▱▱▱▱ 27% (286k/1M · C 98%)
 
 ## Features
 
-- **Low-latency status line (`agy-statusline`):** TrueColor multi-row layout with agent state (`● READY`, `◆ THINK`, `⚙ WORK`, `▸ TOOL`, `! CONFIRM`), compact model pill, execution mode, workspace and Git status, active account badge (`@alias`), image quota, adaptive context bar with cache hit rate, 5h/7d quota countdowns, and a live tool/subagent activity line.
-- **Multi-account vault & switcher (`agt auth` / `agt sw`):** Import the active `agy` account or add accounts via Google OAuth, assign aliases, switch credentials in one command, and optionally resume the latest workspace session (`-c`).
+- **Low-latency status line (`agy-statusline`):** TrueColor multi-row layout with agent state (`● READY`, `◆ THINK`, `⚙ WORK`, `▸ TOOL`, `! CONFIRM`), compact model pill, execution mode, workspace and Git status, active account badge (`@user`), image quota, adaptive context bar with cache hit rate, 5h/7d quota countdowns, and a live tool/subagent activity line.
+- **Multi-account vault & switcher (`agt auth` / `agt sw`):** Import the active `agy` account or add accounts via Google OAuth, switch credentials in one command, and optionally resume the latest workspace session (`-c`).
 - **Live quota monitor & adaptive auto-warmup (`agt q -l` / `agt warmup`):** Track real-time 5h/7d text pools and image generation quotas across all saved accounts, with configurable `adaptive` (learns weekday/weekend work hours and 5h burn duration from `agy-stats.db` with phase-lock hold windows, multi-account staggering, and idle pause), `scheduled`, or `immediate` 5h-window auto-warmup.
 - **SQLite cost & usage analytics (`agt sum`, `sessions`, `requests`, `tools`):** Incrementally index `transcript.jsonl`, `conversation_summaries.db`, and local telemetry snapshots into an independent SQLite WAL database (`table`, `json`, or `md` output).
 - **Token consumption advisor (Web `#/advisor` & session-tree view):** Zero-token Rust preprocessing compresses SQLite usage, cache cold misses, high-water tails, idle MCP tool declarations, repeated file reads, and config footprints into a redacted `<= 10 KB` (`<= 12 KB` per session tree) JSON digest with no raw conversation text or secrets. Provides 7 deterministic findings, one-click idle MCP disable, auto-compact deep-link, and optional explicit-authorization one-shot read-only `agy -p` AI review (selectable model with `XHigh`/`Max` blocked, `--mode plan --sandbox --settings '{"mcpServers":{}}'`, and local report history).
@@ -120,10 +120,9 @@ Both `agt` and `agy-tools` are supported; high-frequency subcommands also accept
 agt auth import
 agt auth login
 agt auth ls
-agt auth alias <account> <name>
 agt auth warmup <account> on
 agt who
-agt sw <idx|alias|email>
+agt sw <idx|email>
 agt sw <target> -c
 
 # Quota, adaptive warmup, analytics, pricing, shell env & self-update
@@ -190,7 +189,7 @@ Edit `~/.gemini/antigravity-cli/agy-statusline.json` directly or via the Web **S
 | `show_cache_hit` | `true` | Show prompt cache hit percentage inside context details |
 | `show_quota_reset` | `true` | Show compact reset countdowns on quota entries |
 | `show_git_ahead_behind` | `true` | Show `↑N` / `↓N` ahead/behind indicators |
-| `show_account_badge` | `true` | Show active account `@alias` from `agy-tools` local cache |
+| `show_account_badge` | `true` | Show active account `@user` email prefix from `agy-tools` local cache |
 | `show_image_quota` | `true` | Show remaining image generation quota percentage |
 | `show_server_badge` | `true` | Show `● :port` OSC 8 link when `agy-tools serve` is running |
 | `show_default_mode` | `false` | Display mode label even when mode is `default` |

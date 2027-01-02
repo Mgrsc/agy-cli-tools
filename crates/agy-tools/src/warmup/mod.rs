@@ -304,7 +304,6 @@ pub fn build_warmup_plan(paths: &AppPaths) -> Result<(WarmupConfig, WarmupPlan)>
             AccountScheduleInput {
                 account_id: acc.id.clone(),
                 email: acc.email.clone(),
-                alias: acc.alias.clone(),
                 is_active,
                 auto_warmup: acc.auto_warmup,
                 created_at: acc.created_at,
@@ -558,7 +557,6 @@ mod tests {
             id: "acc-1".to_string(),
             email: "user@example.com".to_string(),
             name: None,
-            alias: None,
             auto_warmup: true,
             created_at: 0,
             last_used_at: None,

@@ -41,7 +41,6 @@ pub enum AccountQuotaState {
 pub struct AccountScheduleInput {
     pub account_id: String,
     pub email: String,
-    pub alias: Option<String>,
     pub is_active: bool,
     pub auto_warmup: bool,
     pub created_at: i64,
@@ -53,7 +52,6 @@ pub struct AccountScheduleInput {
 pub struct AccountWarmupPlan {
     pub account_id: String,
     pub email: String,
-    pub alias: Option<String>,
     pub is_active: bool,
     pub auto_warmup: bool,
     pub slot: Option<usize>,
@@ -279,7 +277,6 @@ pub fn compute_warmup_plan(
             planned.push(AccountWarmupPlan {
                 account_id: acc.account_id.clone(),
                 email: acc.email.clone(),
-                alias: acc.alias.clone(),
                 is_active: acc.is_active,
                 auto_warmup: false,
                 slot: None,
@@ -302,7 +299,6 @@ pub fn compute_warmup_plan(
             planned.push(AccountWarmupPlan {
                 account_id: acc.account_id.clone(),
                 email: acc.email.clone(),
-                alias: acc.alias.clone(),
                 is_active: acc.is_active,
                 auto_warmup: true,
                 slot,
@@ -323,7 +319,6 @@ pub fn compute_warmup_plan(
             planned.push(AccountWarmupPlan {
                 account_id: acc.account_id.clone(),
                 email: acc.email.clone(),
-                alias: acc.alias.clone(),
                 is_active: acc.is_active,
                 auto_warmup: true,
                 slot,
@@ -360,7 +355,6 @@ pub fn compute_warmup_plan(
             planned.push(AccountWarmupPlan {
                 account_id: acc.account_id.clone(),
                 email: acc.email.clone(),
-                alias: acc.alias.clone(),
                 is_active: acc.is_active,
                 auto_warmup: true,
                 slot,
@@ -384,7 +378,6 @@ pub fn compute_warmup_plan(
             planned.push(AccountWarmupPlan {
                 account_id: acc.account_id.clone(),
                 email: acc.email.clone(),
-                alias: acc.alias.clone(),
                 is_active: acc.is_active,
                 auto_warmup: true,
                 slot,
@@ -428,7 +421,6 @@ mod tests {
         AccountScheduleInput {
             account_id: id.to_string(),
             email: format!("{id}@example.com"),
-            alias: None,
             is_active: active,
             auto_warmup: auto,
             created_at: 100,

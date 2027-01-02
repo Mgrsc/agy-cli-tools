@@ -260,7 +260,6 @@ export interface VaultAccount {
   id: string;
   email: string;
   name: string | null;
-  alias: string | null;
   auto_warmup: boolean;
   is_active: boolean;
   created_at: number;
@@ -272,14 +271,12 @@ export interface VaultAccount {
 export interface VaultQuotaSummary {
   total_accounts: number;
   active_email: string | null;
-  active_alias: string | null;
   avg_gemini_pro_pct: number | null;
   avg_gemini_flash_pct: number | null;
   avg_claude_pct: number | null;
   avg_image_pct: number | null;
   recommended_id: string | null;
   recommended_email: string | null;
-  recommended_alias: string | null;
   auto_warmup_count: number;
 }
 
@@ -409,7 +406,6 @@ export interface WorkProfile {
 export interface AccountWarmupPlan {
   account_id: string;
   email: string;
-  alias: string | null;
   is_active: boolean;
   auto_warmup: boolean;
   slot: number | null;
@@ -777,29 +773,25 @@ export const api = {
       method: "DELETE",
     }),
   vaultAccounts: () => fetchJson<VaultOverviewResponse>("/api/vault/accounts"),
-  vaultImport: (alias?: string) =>
-    fetchJson<{ ok: boolean; id: string; email: string; alias: string | null }>("/api/vault/import", {
+  vaultImport: () =>
+    fetchJson<{ ok: boolean; id: string; email: string }>("/api/vault/import", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ alias: alias?.trim() || null }),
     }),
-  vaultOAuthStart: (alias?: string) =>
+  vaultOAuthStart: () =>
     fetchJson<{ ok: boolean; auth_url: string; state: string }>("/api/vault/oauth/start", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ alias: alias?.trim() || null }),
     }),
-  vaultOAuthCallback: (callbackUrl: string, alias?: string) =>
-    fetchJson<{ ok: boolean; id: string; email: string; alias: string | null }>(
+  vaultOAuthCallback: (callbackUrl: string) =>
+    fetchJson<{ ok: boolean; id: string; email: string }>(
       "/api/vault/oauth/callback",
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ callback_url: callbackUrl.trim(), alias: alias?.trim() || null }),
+        body: JSON.stringify({ callback_url: callbackUrl.trim() }),
       }
     ),
   vaultSwitch: (account: string) =>
-    fetchJson<{ ok: boolean; id: string; email: string; alias: string | null }>("/api/vault/switch", {
+    fetchJson<{ ok: boolean; id: string; email: string }>("/api/vault/switch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ account }),
@@ -813,7 +805,7 @@ export const api = {
         body: JSON.stringify({ account: account || null }),
       }
     ),
-  vaultPatch: (id: string, patch: { alias?: string | null; auto_warmup?: boolean }) =>
+  vaultPatch: (id: string, patch: { auto_warmup?: boolean }) =>
     fetchJson<{ ok: boolean }>(`/api/vault/accounts/${encodeURIComponent(id)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },

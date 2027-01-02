@@ -24,8 +24,8 @@ use crate::service::{
 use crate::statusline::{install_statusline, statusline_install_status, uninstall_statusline};
 use crate::ui::{
     fmt_usd, format_local_minute, format_local_timestamp, format_reset_compact,
-    render_vault_accounts, truncate_width, Column, Style, Table, COLOR_AMBER, COLOR_CYAN,
-    COLOR_GREEN, COLOR_RED,
+    render_vault_accounts, truncate_width, Column, Style, Table, COLOR_AMBER, COLOR_GREEN,
+    COLOR_RED,
 };
 use crate::update::{apply_update, check_update};
 use crate::warmup::config::{load_warmup_config, save_warmup_config, WarmupConfig, WarmupMode};
@@ -214,7 +214,7 @@ pub enum Commands {
         #[arg(long, default_value_t = 25)]
         limit: usize,
     },
-    /// Manage saved agy CLI accounts (import, OAuth login, list, alias, warmup, remove)
+    /// Manage saved agy CLI accounts (import, OAuth login, list, warmup, remove)
     Auth {
         #[command(subcommand)]
         action: AuthAction,
@@ -222,10 +222,10 @@ pub enum Commands {
     /// Show the currently active agy CLI account
     #[command(visible_alias = "who")]
     Whoami,
-    /// Manually switch the active agy CLI account (by index, alias, or email prefix)
+    /// Manually switch the active agy CLI account (by index, email, or unique email prefix)
     #[command(visible_alias = "sw")]
     Switch {
-        #[arg(help = "1-based index, alias, email, or unique email prefix")]
+        #[arg(help = "1-based index, email, or unique email prefix")]
         account: String,
         #[arg(
             short = 'c',
@@ -401,25 +401,15 @@ pub enum PricingAction {
 #[derive(Subcommand, Debug)]
 pub enum AuthAction {
     /// Import the currently logged-in agy CLI account into the local vault
-    Import {
-        #[arg(long, help = "Optional short alias for this account (e.g. pro1, work)")]
-        alias: Option<String>,
-    },
+    Import,
     /// Add an account via Google OAuth browser login
     Login {
-        #[arg(long, help = "Optional short alias for this account")]
-        alias: Option<String>,
         #[arg(long, help = "Print the authorization URL without opening a browser")]
         no_browser: bool,
     },
     /// List all accounts in the local vault with live quota summary
     #[command(visible_alias = "ls")]
     List,
-    /// Set or clear an account alias
-    Alias {
-        account: String,
-        alias: Option<String>,
-    },
     /// Enable or disable lightweight auto-warmup for an account
     Warmup {
         account: String,
@@ -1753,8 +1743,8 @@ fn print_service_status(status: &ServiceStatus) {
 
 fn run_auth_command(paths: &AppPaths, action: AuthAction, fmt: OutputFormat) -> Result<()> {
     match action {
-        AuthAction::Import { alias } => {
-            let acc = import_current_agy_account(paths, alias)?;
+        AuthAction::Import => {
+            let acc = import_current_agy_account(paths)?;
             let rt = build_runtime()?;
             let client = build_http_client()?;
             let refresh = rt.block_on(refresh_single_account(&client, paths, &acc.id))?;
@@ -1765,22 +1755,16 @@ fn run_auth_command(paths: &AppPaths, action: AuthAction, fmt: OutputFormat) -> 
                         "imported": true,
                         "id": acc.id,
                         "email": acc.email,
-                        "alias": acc.alias,
                         "quota": refresh.quota,
                         "refresh_error": refresh.error
                     }))?
                 ),
                 _ => {
                     let style = Style::stdout();
-                    let alias_suffix = acc
-                        .alias
-                        .as_deref()
-                        .map(|a| format!(" {}", style.fg_bold(&format!("@{a}"), COLOR_CYAN)))
-                        .unwrap_or_default();
                     println!(
                         "{}",
                         style.ok_line(&format!(
-                            "Imported account: {}{alias_suffix}",
+                            "Imported account: {}",
                             style.bold(&acc.email)
                         ))
                     );
@@ -1815,7 +1799,7 @@ fn run_auth_command(paths: &AppPaths, action: AuthAction, fmt: OutputFormat) -> 
                 }
             }
         }
-        AuthAction::Login { alias, no_browser } => {
+        AuthAction::Login { no_browser } => {
             let rt = build_runtime()?;
             let client = build_http_client()?;
             let acc = rt.block_on(async {
@@ -1833,7 +1817,7 @@ fn run_auth_command(paths: &AppPaths, action: AuthAction, fmt: OutputFormat) -> 
                 );
                 let (code, redirect_uri) = listener.wait_for_code(Duration::from_secs(300)).await?;
                 let login = complete_oauth_code(&client, &code, &redirect_uri).await?;
-                let saved = upsert_oauth_account(paths, login, alias)?;
+                let saved = upsert_oauth_account(paths, login)?;
                 let _ = refresh_single_account(&client, paths, &saved.id).await;
                 Ok::<_, anyhow::Error>(saved)
             })?;
@@ -1843,8 +1827,7 @@ fn run_auth_command(paths: &AppPaths, action: AuthAction, fmt: OutputFormat) -> 
                     serde_json::to_string_pretty(&serde_json::json!({
                         "logged_in": true,
                         "id": acc.id,
-                        "email": acc.email,
-                        "alias": acc.alias
+                        "email": acc.email
                     }))?
                 ),
                 _ => {
@@ -1863,41 +1846,13 @@ fn run_auth_command(paths: &AppPaths, action: AuthAction, fmt: OutputFormat) -> 
             let accounts = list_public_accounts(paths)?;
             print_vault_accounts(&accounts, fmt)?;
         }
-        AuthAction::Alias { account, alias } => {
-            let updated = update_account_settings(paths, &account, Some(alias), None)?;
-            match fmt {
-                OutputFormat::Json => println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "id": updated.id,
-                        "email": updated.email,
-                        "alias": updated.alias,
-                    }))?
-                ),
-                _ => {
-                    let style = Style::stdout();
-                    let alias_text = updated
-                        .alias
-                        .as_deref()
-                        .map(|a| style.fg_bold(&format!("@{a}"), COLOR_CYAN))
-                        .unwrap_or_else(|| style.dim("(cleared)"));
-                    println!(
-                        "{}",
-                        style.ok_line(&format!(
-                            "Updated alias for {} → {alias_text}",
-                            style.bold(&updated.email)
-                        ))
-                    );
-                }
-            }
-        }
         AuthAction::Warmup {
             account,
             enable,
             disable,
         } => {
             let next_state = enable || !disable;
-            let updated = update_account_settings(paths, &account, None, Some(next_state))?;
+            let updated = update_account_settings(paths, &account, Some(next_state))?;
             match fmt {
                 OutputFormat::Json => println!(
                     "{}",
@@ -1972,16 +1927,12 @@ fn run_whoami_command(paths: &AppPaths, fmt: OutputFormat) -> Result<()> {
             let style = Style::stdout();
             match identity {
                 Some(id) => {
-                    let alias = matched
-                        .and_then(|a| a.alias.as_deref())
-                        .map(|a| format!(" {}", style.fg_bold(&format!("@{a}"), COLOR_CYAN)))
-                        .unwrap_or_default();
                     let tier = matched
                         .and_then(|a| a.quota.as_ref())
                         .map(|q| q.subscription_tier.as_str())
                         .unwrap_or("UNKNOWN");
                     println!(
-                        "{} {}{alias}",
+                        "{} {}",
                         style.fg_bold("●", COLOR_GREEN),
                         style.bold(&id.email)
                     );
@@ -2020,21 +1971,15 @@ fn run_switch_command(
             serde_json::to_string_pretty(&serde_json::json!({
                 "switched": true,
                 "id": switched.id,
-                "email": switched.email,
-                "alias": switched.alias
+                "email": switched.email
             }))?
         ),
         _ => {
             let style = Style::stdout();
-            let alias = switched
-                .alias
-                .as_deref()
-                .map(|a| format!(" {}", style.fg_bold(&format!("@{a}"), COLOR_CYAN)))
-                .unwrap_or_default();
             println!(
                 "{}",
                 style.ok_line(&format!(
-                    "Switched active agy CLI account to {}{alias}",
+                    "Switched active agy CLI account to {}",
                     style.bold(&switched.email)
                 ))
             );
@@ -2314,10 +2259,7 @@ fn run_warmup_command(
                     ]);
                     for a in &plan.accounts {
                         tbl.push_row(vec![
-                            a.alias
-                                .as_deref()
-                                .map(|al| format!("{al} ({})", a.email))
-                                .unwrap_or_else(|| a.email.clone()),
+                            a.email.clone(),
                             if a.is_active { "yes".into() } else { String::new() },
                             a.slot.map(|s| format!("#{s}")).unwrap_or_else(|| "-".into()),
                             format!("+{}m", a.stagger_offset_minutes),
@@ -2498,9 +2440,9 @@ fn print_vault_accounts(accounts: &[AccountPublicView], fmt: OutputFormat) -> Re
         }
         OutputFormat::Md => {
             println!(
-                "| # | Active | Alias | Email | Tier | Pools (5h / 7d) | Image Quota | Warmup |"
+                "| # | Active | Email | Tier | Pools (5h / 7d) | Image Quota | Warmup |"
             );
-            println!("|---:|:---:|---|---|---|---|---|:---:|");
+            println!("|---:|:---:|---|---|---|---|:---:|");
             for (i, a) in accounts.iter().enumerate() {
                 let active = if a.is_active { "★" } else { "" };
                 let tier = a
@@ -2511,10 +2453,9 @@ fn print_vault_accounts(accounts: &[AccountPublicView], fmt: OutputFormat) -> Re
                 let pools = summarize_pools(a);
                 let imgs = summarize_images(a);
                 println!(
-                    "| {} | {} | {} | {} | {} | {} | {} | {} |",
+                    "| {} | {} | {} | {} | {} | {} | {} |",
                     i + 1,
                     active,
-                    a.alias.as_deref().unwrap_or("-"),
                     a.email,
                     tier,
                     pools,

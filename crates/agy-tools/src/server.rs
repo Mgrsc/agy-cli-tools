@@ -71,7 +71,6 @@ const MAX_PENDING_OAUTH: usize = 8;
 
 struct PendingOAuthEntry {
     redirect_uri: String,
-    alias: Option<String>,
     created_at: i64,
     cancel_tx: watch::Sender<bool>,
 }
@@ -149,21 +148,9 @@ struct SetPricePayload {
     price: ModelPrice,
 }
 
-#[derive(Deserialize, Default)]
-struct ImportAccountPayload {
-    alias: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-struct StartOAuthPayload {
-    alias: Option<String>,
-}
-
 #[derive(Deserialize)]
 struct CompleteOAuthPayload {
     callback_url: String,
-    #[serde(default)]
-    alias: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -176,17 +163,8 @@ struct RefreshQuotaPayload {
     account: Option<String>,
 }
 
-fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Some(Option::<String>::deserialize(deserializer)?))
-}
-
 #[derive(Deserialize, Default)]
 struct PatchAccountPayload {
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    alias: Option<Option<String>>,
     #[serde(default)]
     auto_warmup: Option<bool>,
 }
@@ -195,14 +173,12 @@ struct PatchAccountPayload {
 struct VaultQuotaSummary {
     total_accounts: usize,
     active_email: Option<String>,
-    active_alias: Option<String>,
     avg_gemini_pro_pct: Option<f64>,
     avg_gemini_flash_pct: Option<f64>,
     avg_claude_pct: Option<f64>,
     avg_image_pct: Option<f64>,
     recommended_id: Option<String>,
     recommended_email: Option<String>,
-    recommended_alias: Option<String>,
     auto_warmup_count: usize,
 }
 
@@ -627,24 +603,15 @@ fn build_vault_summary(
         }
     }
 
-    let active_alias = active_email.as_deref().and_then(|ae| {
-        accounts
-            .iter()
-            .find(|a| a.email.eq_ignore_ascii_case(ae))
-            .and_then(|a| a.alias.clone())
-    });
-
     VaultQuotaSummary {
         total_accounts: accounts.len(),
         active_email,
-        active_alias,
         avg_gemini_pro_pct: avg_opt(&pro_vals),
         avg_gemini_flash_pct: avg_opt(&flash_vals),
         avg_claude_pct: avg_opt(&claude_vals),
         avg_image_pct: avg_opt(&image_vals),
         recommended_id: best_acc.map(|a| a.id.clone()),
         recommended_email: best_acc.map(|a| a.email.clone()),
-        recommended_alias: best_acc.and_then(|a| a.alias.clone()),
         auto_warmup_count: accounts.iter().filter(|a| a.auto_warmup).count(),
     }
 }
@@ -776,22 +743,19 @@ async fn api_vault_list(
 
 async fn api_vault_import(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<ImportAccountPayload>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let imported = import_current_agy_account(&state.paths, body.alias).map_err(api_err)?;
+    let imported = import_current_agy_account(&state.paths).map_err(api_err)?;
     let _ = refresh_single_account(&state.http, &state.paths, &imported.id).await;
     broadcast_accounts(&state, "import");
     Ok(Json(json!({
         "ok": true,
         "id": imported.id,
-        "email": imported.email,
-        "alias": imported.alias
+        "email": imported.email
     })))
 }
 
 async fn api_vault_oauth_start(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<StartOAuthPayload>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     if !has_oauth_login_credentials() {
         return Err((
@@ -817,7 +781,6 @@ async fn api_vault_oauth_start(
     let auth_url = listener.auth_url.clone();
     let oauth_state = listener.state.clone();
     let redirect_uri = listener.redirect_uri.clone();
-    let alias = body.alias;
     let (cancel_tx, cancel_rx) = watch::channel(false);
 
     {
@@ -826,7 +789,6 @@ async fn api_vault_oauth_start(
             oauth_state.clone(),
             PendingOAuthEntry {
                 redirect_uri,
-                alias: alias.clone(),
                 created_at: now,
                 cancel_tx,
             },
@@ -844,7 +806,7 @@ async fn api_vault_oauth_start(
         let entry = st.pending_oauth.lock().unwrap().remove(&state_key);
         if let (Ok((code, redirect_uri)), Some(_)) = (code_res, entry) {
             if let Ok(login) = complete_oauth_code(&st.http, &code, &redirect_uri).await {
-                if let Ok(acc) = upsert_oauth_account(&st.paths, login, alias) {
+                if let Ok(acc) = upsert_oauth_account(&st.paths, login) {
                     let _ = refresh_single_account(&st.http, &st.paths, &acc.id).await;
                     broadcast_accounts(&st, "oauth_complete");
                 }
@@ -926,23 +888,17 @@ async fn api_vault_oauth_callback(
     let _ = pending.cancel_tx.send(true);
     let redirect_uri = pending.redirect_uri;
 
-    let alias = body
-        .alias
-        .filter(|s| !s.trim().is_empty())
-        .or(pending.alias);
-
     let login = complete_oauth_code(&state.http, &code, &redirect_uri)
         .await
         .map_err(api_err)?;
-    let acc = upsert_oauth_account(&state.paths, login, alias).map_err(api_err)?;
+    let acc = upsert_oauth_account(&state.paths, login).map_err(api_err)?;
     let _ = refresh_single_account(&state.http, &state.paths, &acc.id).await;
     broadcast_accounts(&state, "oauth_complete");
 
     Ok(Json(json!({
         "ok": true,
         "id": acc.id,
-        "email": acc.email,
-        "alias": acc.alias
+        "email": acc.email
     })))
 }
 
@@ -957,8 +913,7 @@ async fn api_vault_switch(
     Ok(Json(json!({
         "ok": true,
         "id": switched.id,
-        "email": switched.email,
-        "alias": switched.alias
+        "email": switched.email
     })))
 }
 
@@ -1020,14 +975,12 @@ async fn api_vault_patch(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<PatchAccountPayload>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let updated = update_account_settings(&state.paths, &id, body.alias, body.auto_warmup)
-        .map_err(api_err)?;
+    let updated = update_account_settings(&state.paths, &id, body.auto_warmup).map_err(api_err)?;
     broadcast_accounts(&state, "update");
     Ok(Json(json!({
         "ok": true,
         "id": updated.id,
         "email": updated.email,
-        "alias": updated.alias,
         "auto_warmup": updated.auto_warmup
     })))
 }

@@ -679,7 +679,7 @@ export function WarmupSchedulePanel({ externalData, onUpdated }: WarmupScheduleP
                   <tr key={acc.account_id} className="align-middle">
                     <td className="px-2.5 py-1.5 font-mono text-[11px]">
                       <span className="font-medium text-zinc-900 dark:text-zinc-100">
-                        {acc.alias || acc.email}
+                        {acc.email}
                       </span>
                       {acc.is_active && (
                         <span className="ml-1.5 rounded bg-emerald-50 px-1 py-0.5 text-[10px] text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
